@@ -36,6 +36,7 @@ every monitor with an alarm until you acknowledge it.
 | One cable's pins **≥ 4 A apart**, with the cable at **≥ 15 A**, for 5 s | Amber **WARNING** and an entry in the incident log (early sign of a bad connection) |
 | A pin carrying **≥ 7 A for minutes** | Amber **WARNING** and an entry in the incident log |
 | A card **> 20 W over your power cap** for 30 s | Amber **WARNING** (the cap may have been reset by a driver update) |
+| Afterburner's **applied power limit above your cap** for a minute | Amber **WARNING**: re-apply your Afterburner profile |
 | Sensor data missing, stale or frozen | **NOT PROTECTED** shown with the fix; full-screen alert after 30 s |
 
 The warning rules only warn. Only the 8 A rule and the PSU alarm close programs.
@@ -46,7 +47,7 @@ The warning rules only warn. Only the 8 A rule and the PSU alarm close programs.
 
 ## The panel
 
-- **HIGHEST PIN**: the highest of the 12 currents, how close it is to the 8 A limit, and a headroom bar (caution zone 6–8 A, grey tick at the limit) you can read from across the room.
+- **HIGHEST PIN**: the highest of the 12 currents, how close it is to the 8 A limit, and an inline gauge (caution zone 6–8 A, tick at the limit) you can read from across the room.
 - **Balance strip under each cable**: a band from the cable's lowest to its highest pin. Narrow means the pins share evenly; wide means one pin is doing more than its share. It turns amber at the same point the uneven-current warning fires.
 - **PSU box**: output, efficiency, temperature and fan, each with today's average and maximum (minimum for efficiency).
 - **Power path diagram**: PSU → +12 V bus (a gauge with the safe 11.6–12.6 V band) → cable 1 and cable 2 → six pins each → the card they feed.
@@ -70,7 +71,8 @@ The warning rules only warn. Only the 8 A rule and the PSU alarm close programs.
 | ![Hover help](docs/screenshots/hover-help.png) | ![Night mode](docs/screenshots/night-mode.png) |
 
 Colour carries meaning only: labels, wiring and normal bars are grey, green means healthy, **amber** means caution or not protected, and **red**
-means over a limit. The design follows high-performance HMI practice: calm when healthy, loud when not.
+means over a limit. Readings that have gone stale are dimmed instead of keeping their live colours. The design
+follows high-performance HMI practice: calm when healthy, loud when not.
 
 ## Requirements
 
@@ -93,8 +95,9 @@ No administrator rights are needed.
    launcher\build.bat
    ```
    It uses the C# compiler that ships with Windows.
-3. Double-click **`Install Substashen Autostart.bat`**.
+3. Double-click **`Install Substashen Autostart.bat`** in File Explorer.
    Substashen appears in *Settings → Apps → Startup* with an on/off toggle, and starts straight away.
+   (The helper scripts it runs live in `launcher\`.)
 
 To remove it, run **`Remove Substashen Autostart.bat`**.
 
@@ -122,7 +125,7 @@ Keys work after you click the panel once.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `power_cap_w` | `270` | Your GPU power limit; the power-cap warning triggers 20 W above it |
+| `power_cap_w` | `270` | Your GPU power limit. Warns if a card draws 20 W more for 30 s, or if Afterburner's applied limit is above it for a minute (e.g. your profile wasn't re-applied after a reboot) |
 | `gpu_models` | — | Names shown above each card, e.g. `{"MSI": "MSI RTX 5080 VENTUS 3X OC"}` |
 | `view`, `zoom`, `pos` | — | Saved automatically |
 
@@ -130,8 +133,8 @@ Keys work after you click the panel once.
 
 - **`incidents.log`**: every alarm, warning, acknowledgement, start/stop and wake from sleep, with all 12 pin
   values at that moment, plus a daily summary (peak pins, time ≥ 6 A, widest spread).
-- **`day.json`**: today's peaks and counts, saved on exit so a relaunch keeps them; a day that ended while
-  the app was closed gets its daily summary at the next start.
+- **`day.json`**: today's peaks and counts, saved every 5 minutes and on exit, so a relaunch, shutdown or
+  crash keeps them; a day that ended while the app was closed gets its daily summary at the next start.
 - **`substashen.log`**: internal errors only.
 
 ## How it gets the data
@@ -152,14 +155,15 @@ MSI Center profile file ── kWh history ────────────�
   `MACMSharedMemory`, mapped read-only every 5 s, so Substashen can never change them.
 - **Memory temperature** comes from the NVIDIA driver's own thermal-sensor query (NVAPI, read-only) every 5 s,
   matched to each card by its PCI bus.
-- **Lightweight**: about 0.5% of one CPU core at idle and about 30 MB of private memory. Drawing is
-  retained: only changed values are updated, each screen region is repainted on its own, and drawing
-  pauses while minimized.
+- **Lightweight**: about 0.6% of one CPU core at idle, about 42 MB working set and 23 MB private memory, and
+  no GPU memory (it draws on the CPU). Drawing is retained: only changed values are updated, each screen
+  region is repainted on its own, animation runs only while something moves, and drawing pauses while minimized.
 
 ## Testing
 
 ```bat
-python substashen.pyw --selftest     :: rules, debounce, warning rules, sensor-name mapping, alarm files
+python substashen.pyw --selftest     :: rules, debounce, warning rules, readers (Afterburner memory, MSI record,
+                                     :: nvidia-smi output), sensor-name mapping, day.json, alarm files
 python substashen.pyw --demo         :: fake data, safe to click around
 python substashen.pyw --demo-fault   :: fake 8.4 A pin: shows the alert (demo never closes programs)
 ```

@@ -1,27 +1,32 @@
-# Builds substashen.ico: a one-line-diagram glyph (yellow busbar feeding two lines, each with a red breaker),
-# drawn separately at every size so the small ones stay crisp instead of being shrunk from 256 px.
+# Builds substashen.ico and docs/icon.png: the app's one-line diagram as a glyph, in the panel's own palette:
+# a steel busbar feeding two lines through hollow breakers to cyan loads. No amber or red: those mean caution
+# and alarm inside the app, so the icon never looks like a fault. Drawn at 4x and downsampled at every size.
 import os
 from PIL import Image, ImageDraw
 
-BG, EDGE, BUS, BRK, LOAD = (11, 12, 14, 255), (51, 117, 140, 255), (227, 207, 62, 255), (209, 64, 56, 255), (82, 207, 245, 255)
+BG, EDGE = (11, 12, 14, 255), (35, 39, 44, 255)
+BUS, LINE, LOAD = (196, 204, 212, 255), (142, 154, 166, 255), (92, 200, 238, 255)
+SS = 4
 
 
 def glyph(n):
-    im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    N = n * SS
+    im = Image.new("RGBA", (N, N), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    u = n / 16  # design grid: 16 x 16
-    px = lambda v: round(v * u)
-    d.rounded_rectangle([0, 0, n - 1, n - 1], radius=max(1, px(2.5)), fill=BG, outline=EDGE if n >= 24 else None)
-    lw = max(1, px(1.2))
-    d.rectangle([px(3.5), px(3), px(3.5) + max(1, px(1.6)), px(13)], fill=BUS)          # vertical busbar
-    for y in (5.5, 10.5):                                                              # two feeders
-        d.rectangle([px(4.5), px(y) - lw // 2, px(13), px(y) - lw // 2 + lw - 1], fill=BUS)
-        s = max(2, px(2.6))                                                            # breaker
-        bx, by = px(7.2), px(y) - s // 2
-        d.rectangle([bx, by, bx + s - 1, by + s - 1], fill=BRK)
-        if n >= 32:                                                                    # load marker at the end
-            d.rectangle([px(12.2), px(y) - px(1.2), px(13.6), px(y) + px(1.2)], outline=LOAD, width=max(1, px(0.4)))
-    return im
+    u = N / 16  # design grid: 16 x 16
+    P = lambda v: round(v * u)
+    d.rounded_rectangle([0, 0, N - 1, N - 1], radius=P(3.2), fill=BG, outline=EDGE if n >= 32 else None,
+                        width=max(1, P(0.35)))
+    small = n < 24
+    bw, lw, ring = (2.3, 1.5, 0.95) if small else (1.9, 1.1, 0.75)  # heavier strokes so tiny sizes survive
+    bx = 3.0                                                        # content spans 3.0-13.0: centred
+    d.rectangle([P(bx), P(2.6), P(bx + bw), P(13.4)], fill=BUS)                         # busbar
+    for y in (5.6, 10.4):
+        d.rectangle([P(bx + bw), P(y - lw / 2), P(11.6), P(y + lw / 2)], fill=LINE)     # feeder
+        d.rectangle([P(6.4), P(y - 1.5), P(9.4), P(y + 1.5)], fill=BG, outline=BUS,     # breaker
+                    width=max(1, P(ring)))
+        d.rectangle([P(11.6), P(y - 1.35), P(13.0), P(y + 1.35)], fill=LOAD)            # load
+    return im.resize((n, n), Image.LANCZOS)
 
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

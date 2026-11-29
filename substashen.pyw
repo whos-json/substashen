@@ -74,6 +74,7 @@ class _MBI(ctypes.Structure):
 
 
 _map = None  # (handle, view, size)
+MAHM_NAME = "MAHMSharedMemory"
 
 PSU_MAP = {"PSU 12V current": "+12V Current", "PSU 5V current": "+5V Current", "PSU 3.3V current": "+3.3V Current",
            "PSU power": "PSU Power Out", "PSU efficiency": "PSU Efficiency", "PSU temperature": "PSU Temperature",
@@ -103,12 +104,14 @@ def read_afterburner():
     """Returns (normalised readings, seconds since Afterburner last updated), or None if Afterburner isn't there."""
     global _map
     if _map is None:
-        h = k32.OpenFileMappingW(4, False, "MAHMSharedMemory")
+        h = k32.OpenFileMappingW(4, False, MAHM_NAME)
         if not h:
             return None
         view = k32.MapViewOfFile(h, 4, 0, 0, 0)
         mbi = _MBI()
         if not view or not k32.VirtualQuery(view, ctypes.byref(mbi), ctypes.sizeof(mbi)):
+            if view:
+                k32.UnmapViewOfFile(view)
             k32.CloseHandle(h)
             return None
         _map = (h, view, mbi.RegionSize)
@@ -140,7 +143,10 @@ def read_afterburner():
         val = ctypes.c_float.from_address(view + b + 1300).value  # read just the value, in place
         if usable(val):
             out.append((sensor, label, val, unit))
-    return out, time.time() - t, t
+    age = time.time() - t
+    if age > STALE_S:  # hung, or crashed without writing 0xDEAD: let go, so this app never keeps a dead copy of the
+        _unmap()       # memory alive (a restarted Afterburner gets a fresh one); it is opened again on the next read
+    return out, age, t
 
 
 _layout = None  # (header key, [(entry offset, name bytes, sensor, label, unit)], complete)
@@ -256,9 +262,10 @@ def mem_temps():
                 out[bus] = s.t[2] / 256
         # every read failing for ~60 s (12 polls) means the handles went stale in a driver reset: enumerate again
         _nvapi_empty = 0 if out or not by_bus else _nvapi_empty + 1
-        if _nvapi_empty >= 12:
-            log("NVAPI handles stale; re-enumerating")
-            _nvapi, _nvapi_empty = None, 0
+        if _nvapi_empty and _nvapi_empty % 12 == 0:
+            if _nvapi_empty == 12:  # logged once per outage, not once a minute
+                log("NVAPI handles stale; re-enumerating")
+            _nvapi = None
         return out
     except Exception:
         log("memory temperature unavailable:\n" + traceback.format_exc())
@@ -341,9 +348,11 @@ SEVERITY = {"test": 0, "offline": 1, "volt": 2, "pin": 3}  # a test never outran
 # against incidents.log; the 8 A pin rule above stays the only one that closes programs.
 IMB_SPREAD_A, IMB_MIN_TOTAL_A, IMB_HOLD_S = 4.0, 15.0, 5  # one cable's pins far apart under real load
 CAP_MARGIN_W, CAP_HOLD_S = 20, 30                          # card above its power cap (settings "power_cap_w")
+LIMIT_SLACK_PCT, LIMIT_HOLD_S = 3, 60  # Afterburner's applied limit above that cap: profile not applied (e.g. after boot)
 HEAT_RMS_A, HEAT_TAU_S = 7.0, 120                          # a pin carrying a lot for minutes, not just a spike
 INCIDENT_FILE = os.path.join(HERE, "incidents.log")
 DAY_FILE = os.path.join(HERE, "day.json")  # today's peaks and counts, kept across a relaunch
+DAY_SAVE_S = 300  # also written this often while running, so a shutdown loses a few minutes, not the day
 
 
 def parse_cap(v):
@@ -355,7 +364,7 @@ def parse_cap(v):
     return v if math.isfinite(v) and v > 0 else 270.0
 
 
-def advisory_checks(pins, gpu_power, cap_w, mem, now, dt):
+def advisory_checks(pins, gpu_power, cap_w, mem, now, dt, limits=None):
     """Warn-only rules. `mem` keeps timers and running averages between calls. Returns {key: short message}."""
     active = {}
     for n, vals in pins.items():
@@ -383,6 +392,15 @@ def advisory_checks(pins, gpu_power, cap_w, mem, now, dt):
             mem.setdefault(k, now)
             if now - mem[k] >= CAP_HOLD_S:
                 active[k] = f"GPU{g} {w:.0f} W, over your {cap_w:.0f} W cap"
+        else:
+            mem.pop(k, None)
+    want = cap_w / GPU_TDP_W * 100  # 270 W of 360 W = 75 %
+    for g, pct in (limits or {}).items():  # warns before any load, unlike the cap rule above
+        k = f"lim{g}"
+        if pct is not None and pct > want + LIMIT_SLACK_PCT:
+            mem.setdefault(k, now)
+            if now - mem[k] >= LIMIT_HOLD_S:
+                active[k] = f"GPU{g} power limit {pct}%, expected {want:.0f}%: re-apply your Afterburner profile"
         else:
             mem.pop(k, None)
     return active
@@ -415,7 +433,8 @@ def _exe_path(pid):
 
 def run_bounded(args, timeout):
     """subprocess.run waits for a killed child on Windows; a driver-hung nvidia-smi would block forever."""
-    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=NOWIN)
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                         creationflags=NOWIN)  # replace: a program name outside the code page must not fail the listing
     try:
         out, _ = p.communicate(timeout=timeout)
         return p.returncode, out
@@ -608,6 +627,8 @@ def _hid_io(h, fn, buf, ms):
 
 
 def _psu_transact(cmd, ms):
+    if cmd not in PSU_READ_ONLY:
+        raise ValueError(f"refusing to send PSU command 0x{cmd:02X}: not on the read-only allowlist")
     path = psu_path()
     if not path:
         return None
@@ -642,8 +663,6 @@ def _psu_transact(cmd, ms):
 
 def psu_read(cmd, ms=500, tries=3):
     """Sends `00 51 <cmd>` (READ) and returns the reply bytes after the echo, or None. Only PSU_READ_ONLY commands."""
-    if cmd not in PSU_READ_ONLY:
-        raise ValueError(f"refusing to send PSU command 0x{cmd:02X}: not on the read-only allowlist")
     for attempt in range(tries):
         r = _psu_transact(cmd, ms)
         if r is not None:
@@ -666,10 +685,10 @@ def psu_runtimes():
 
 
 def read_msi_record():
-    """MSI Center's PSU record: lifetime kWh, all-time averages, kWh per day. {} if MSI Center isn't installed."""
+    """MSI Center's PSU record: lifetime kWh and kWh per day. {} if MSI Center isn't installed."""
     if DEMO:
         today = datetime.date.today()
-        return {"kwh_total": 271.2, "avg_w": 141.6, "avg_eff": 81.4,
+        return {"kwh_total": 271.2,
                 "daily": {today - datetime.timedelta(d): v for d, v in
                           ((6, 1.21), (5, 2.14), (4, 0.98), (3, 0.64), (2, 1.87), (1, 1.32), (0, 0.35))}}
     import configparser
@@ -677,18 +696,15 @@ def read_msi_record():
     try:
         if not ini.read(MSI_RECORD, encoding="utf-8-sig"):
             return {}
-        d = ini["Data"]
-        count = float(d.get("Count", 0)) or None
         daily = {}
         for k, v in (ini["WeeklyChart"].items() if ini.has_section("WeeklyChart") else []):
             try:
-                daily[datetime.datetime.strptime(k, "%m-%d-%Y").date()] = float(v)
+                day, kwh = datetime.datetime.strptime(k, "%m-%d-%Y").date(), float(v)
             except ValueError:
-                pass
-        return {"kwh_total": float(d.get("kWh_Total", "nan")),
-                "avg_w": float(d.get("Wattage_Total", 0)) / count if count else None,
-                "avg_eff": float(d.get("Efficiency_Total", 0)) / count if count else None,
-                "daily": daily}
+                continue
+            if math.isfinite(kwh) and kwh >= 0:  # a NaN here would reach the bar chart's coordinates
+                daily[day] = kwh
+        return {"kwh_total": float(ini["Data"].get("kWh_Total", "nan")), "daily": daily}
     except (configparser.Error, KeyError, ValueError, OSError) as e:
         log(f"MSI Center record unreadable: {e}")
         return {}
@@ -744,7 +760,7 @@ def section(c, x0, y0, x1, code, title, right="", right_color=SUB):
     c.create_text(x0 + 14, y0 + 16, text=code, fill=DIM, font=F(10), anchor="w")
     c.create_text(x0 + 36, y0 + 16, text=title.upper(), fill=TXT2, font=F(12, "cond_b"), anchor="w")
     if right:
-        c.create_text(x1 - 14, y0 + 16, text=right, fill=right_color, font=F(11), anchor="e")
+        c.create_text(x1 - 14, y0 + 16, text=right, fill=right_color, font=F(11, "cond"), anchor="e")
 
 
 def button(c, x1, y, text, cmd, fg=SUB, fill=PANEL, edge=LINE, size=10, hover=None):
@@ -817,17 +833,23 @@ def draw_pins(c, x0, x1, bt, bb, pins, size=10, volts=None, alarms=None):
 def fan_path(cx, cy, rh, r, a, style, blades):
     """Every blade's curved leading edge as ONE polyline (out to the rim and back; the joins sit under the hub),
     so turning a fan is a single coords() call instead of one per blade."""
-    sweep = 48 if style == "dell" else 56
-    pts = []
-    for b in range(blades):
-        edge = []
-        for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
-            rr = rh + (r - rh) * t
-            ang = math.radians(a + 360 * b / blades + sweep * t * (1.2 - 0.2 * t))
-            edge.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
-        for x, y in edge + edge[::-1]:
-            pts += (x, y)
-    return pts
+    shape = _fan_shape.get((rh, r, style, blades))
+    if shape is None:  # the outline at angle 0 around (0, 0), worked out once per fan size
+        sweep = 48 if style == "dell" else 56
+        shape = []
+        for b in range(blades):
+            edge = []
+            for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
+                rr = rh + (r - rh) * t
+                ang = math.radians(360 * b / blades + sweep * t * (1.2 - 0.2 * t))
+                edge.append((rr * math.cos(ang), rr * math.sin(ang)))
+            shape += edge + edge[::-1]
+        _fan_shape[(rh, r, style, blades)] = shape
+    co, si = math.cos(math.radians(a)), math.sin(math.radians(a))
+    return [v for x, y in shape for v in (cx + x * co - y * si, cy + x * si + y * co)]
+
+
+_fan_shape = {}
 
 
 GPU_LOOK = {  # front views of the two cards in this PC, simplified to outlines
@@ -950,7 +972,7 @@ class App:
         # two sizes: full (everything) and standard (no trend/energy row); anything else saved becomes standard
         self.view = self.settings.get("view") or "standard"
         self.view = self.view if self.view in VIEWS else "standard"
-        self.night, self.night_force = False, None  # night dimming: N key toggles by hand
+        self.night = False  # night dimming: N key toggles by hand, never by the clock
         try:  # hand-edited settings must never stop protection starting
             self.idle_alpha = min(1.0, max(0.3, float(self.settings.get("idle_opacity", 1.0))))  # 1.0 = off; O: 0.8
         except (TypeError, ValueError):
@@ -970,7 +992,7 @@ class App:
         self.resizing, self.zoom_job, self.started = False, None, time.time()
         self.warnings, self.adv_mem, self.last_collect, self.last_tick = {}, {}, None, time.time()
         self.recent = collections.deque(maxlen=8)  # recent incidents, shown in the DATA view
-        self.day_stats = self.load_day()
+        self.day_stats, self.day_saved = self.load_day(), time.time()
         self.table = tk.Text(r, bg=BG, fg=TXT2, font=(FONT["mono"], -round(11 * SCALE)), bd=0, width=120, height=34,
                              highlightthickness=1, highlightbackground=LINE, padx=14, pady=10)
         self.table.tag_config("h", foreground=SUB)
@@ -1027,7 +1049,7 @@ class App:
         self.render(self.last_frame)
 
     def toggle_night(self):
-        self.night_force = not self.night
+        self.night = not self.night
         self.render(self.last_frame)
 
     def toggle_opacity(self):
@@ -1192,7 +1214,8 @@ class App:
                        max_spread=float(d["max_spread"]), alarms=int(d["alarms"]), warnings=int(d["warnings"]),
                        peak={str(n): float(a) for n, a in d["peak"].items()},
                        pin_peak={(n, int(p)): float(a) for k, a in d["pin_peak"].items() for n, p in [k.split(",")]},
-                       psu={k: [float(a[0]), int(a[1]), float(a[2]), float(a[3])] for k, a in d.get("psu", {}).items()},
+                       psu={k: [float(a[0]), max(1, int(a[1])), float(a[2]), float(a[3])]
+                            for k, a in d.get("psu", {}).items()},
                        gpu_tmax={str(k): float(v) for k, v in d.get("gpu_tmax", {}).items()})
         except (KeyError, ValueError, TypeError, AttributeError, IndexError):
             return self.new_day()
@@ -1328,16 +1351,17 @@ class App:
         self.last_collect = now
         if self.day_stats["date"] != datetime.date.today():  # daily summary: written when the date changes
             self.write_day()
-            self.day_stats = self.new_day()
-            if not DEMO:
-                self.save_day()  # drop yesterday from day.json so a crash cannot write its DAILY line again
+            self.day_stats, self.day_saved = self.new_day(), 0  # saved below: yesterday's DAILY line is never repeated
+        if not DEMO and now - self.day_saved >= DAY_SAVE_S:  # a shutdown or crash never reaches quit()
+            self.day_saved = now
+            self.save_day()
         if fresh:
             every = [a for v in self.pins.values() for _, a in v]
             if every:
                 self.hist["worst"].append(max(every))
             self.day_pins(dt)
             active = advisory_checks(self.pins, {g: d["v"].get("GPU Power") for g, d in gpus.items()}, self.power_cap,
-                                     self.adv_mem, now, dt)
+                                     self.adv_mem, now, dt, {g: o.get("power") for g, o in self.oc.items()})
             for k in active.keys() - self.warnings.keys():
                 self.event("WARNING", active[k], self.snapshot())
                 self.day_stats["warnings"] += 1
@@ -1420,7 +1444,8 @@ class App:
 
     def show_issue(self):
         issue, fix = self.link_now
-        self.set("issue", text=issue or self.link_idle, fill=WARN if issue else DIM)
+        self.set("issue", text=issue or self.link_idle, fill=WARN if issue else DIM,
+                 font=F(12, "cond_b") if issue else F(11, "cond"))
         self.set("fix_btn", state="normal" if fix else "hidden")
         self.set("fix_btn_t", text=fix or "", state="normal" if fix else "hidden")
         # hover help covers the whole LINK row while the pointer is on something, then the row comes back
@@ -1462,7 +1487,7 @@ class App:
             return ("MSI Afterburner isn't running. Start it to restore protection.", "START AFTERBURNER",
                     [("AFTERBURNER", BAD, "DOWN"), ("GPUS", DIM, "-"), ("PIN SENSORS", DIM, "-"), ("12V READING", DIM, "-"),
                      ("PSU USB", DIM, "-")])
-        ngpu = len({GPU_RE.search(s).group(1) for s, *_ in readings if GPU_RE.search(s)})
+        ngpu = len(self.gpus)  # collect() has already grouped these readings
         npin = sum(1 for s, l, v, u in readings if s == "MSI PSU" and u == "A" and PIN_RE.search(l) and 0 <= v < PIN_GARBAGE_A)
         has12 = any(s == "MSI PSU" and l == "+12V" for s, l, v, u in readings)
         stale = age > STALE_S
@@ -1492,16 +1517,11 @@ class App:
         gpu_sig = tuple((k, self.gpus[k]["name"]) for k in sorted(self.gpus)) if readings else ()
         sig = (readings is None, gpu_sig, tuple((k, len(v)) for k, v in sorted(self.pins.items())),
                tuple(sorted(self.cable_map.items())),
-               time.time() < self.confirm_until, datetime.date.today(), round(SCALE, 3), self.view,
-               self.night_now())
+               time.time() < self.confirm_until, datetime.date.today(), round(SCALE, 3), self.view, self.night)
         if sig != self.sig:
             self.build(readings is not None)
             self.sig = sig
         self.update(readings, faults, age)
-
-    def night_now(self):
-        self.night = bool(self.night_force)  # by hand only (N key), never by the clock
-        return self.night
 
     def build(self, live):
         c = self.c
@@ -1509,9 +1529,17 @@ class App:
         self.items, self.cache, self.fan_specs, self.flow_specs, self.flow_shown = {}, {}, [], [], set()  # new dots start hidden
         c.create_rectangle(0, 0, W - 1, self.ph() - 1, fill=PANEL, outline=LINE)
         # header
-        self.tip(c.create_text(14, HEAD_H / 2, text=APP.upper(), fill=TXT, font=F(14, "mono_b"), anchor="w"),
+        # the logo (same drawing as substashen.ico, see launcher\make_icon.py): bus, two breakers, cyan loads
+        u, gy = 1.4, HEAD_H / 2 - 8 * 1.4  # 16-unit design grid at 22 layout units, centred; content spans grid x 3-13
+        G = lambda x, y: (14 + (x - 3) * u, gy + y * u)
+        c.create_rectangle(*G(3, 2.6), *G(4.9, 13.4), fill="#c4ccd4", outline="")
+        for y in (5.6, 10.4):
+            c.create_rectangle(*G(4.9, y - 0.55), *G(11.6, y + 0.55), fill=S_BUS, outline="")
+            c.create_rectangle(*G(6.4, y - 1.5), *G(9.4, y + 1.5), fill=BG, outline="#c4ccd4", width=1.2 * SCALE)
+            c.create_rectangle(*G(11.6, y - 1.35), *G(13, y + 1.35), fill=S_ID, outline="")
+        self.tip(c.create_text(36, HEAD_H / 2, text=APP.upper(), fill=TXT, font=F(14, "mono_b"), anchor="w"),
                  "Keys: T test  D data  M minimize  C size (full/standard)  N night  O see-through.  Double-click header: size.")
-        self.tip(c.create_text(150, HEAD_H / 2, text="HIGHEST PIN", fill=SUB, font=F(11, "cond_b"), anchor="w"),
+        self.tip(c.create_text(150, HEAD_H / 2, text="HIGHEST PIN", fill=S_LBL, font=F(11, "cond"), anchor="w"),
                  "The highest of the 12 pin currents right now, and how close it is to the 8 A limit.")
         self.tip(self.text("worst", 236, HEAD_H / 2, "", S_VAL, 19, "mono_b"),
                  "The highest of the 12 pin currents right now, and how close it is to the 8 A limit.")
@@ -1553,7 +1581,7 @@ class App:
         # link row: is the data path healthy, and what to do if not
         ly = HEAD_H + LINK_H / 2
         c.create_line(0, HEAD_H + LINK_H, W, HEAD_H + LINK_H, fill=LINE)
-        self.tip(c.create_text(14, ly, text="LINK", fill=DIM, font=F(10, "cond_b"), anchor="w"),
+        self.tip(c.create_text(14, ly, text="LINK", fill=S_LBL, font=F(11, "cond"), anchor="w"),
                  "Data links: Afterburner freshness, GPUs seen, pin sensors, PSU 12 V reading, PSU USB.")
         x = 52
         for i, label in enumerate(("AFTERBURNER", "GPUS", "PIN SENSORS", "12V READING", "PSU USB")):
@@ -1601,21 +1629,21 @@ class App:
         section(c, 0, DIAG_Y, W, "01", "Power path  PSU → cables → GPUs")
         x = W - 14  # colour legend, right-aligned: what the pin colours mean
         for label, col in ((f"> {PIN_MAX_A:.0f} A LIMIT", BAD), (f"\u2265 {PIN_WARN_A:.0f} A CAUTION", WARN), ("NORMAL", BAR_OK)):
-            c.create_text(x, DIAG_Y + 16, text=label, fill=SUB, font=F(11, "cond_b"), anchor="e")
-            x -= font(11, "cond_b").measure(label) / SCALE + 8
+            c.create_text(x, DIAG_Y + 16, text=label, fill=S_LBL, font=F(11, "cond"), anchor="e")
+            x -= font(11, "cond").measure(label) / SCALE + 8
             c.create_rectangle(x - 9, DIAG_Y + 12, x, DIAG_Y + 21, fill=col, outline="")
             x -= 22
         # source: the PSU
-        px0, py0, px1, py1 = 16, DIAG_Y + 40, 196, DIAG_Y + 344
+        px0, py0, px1, py1 = 14, DIAG_Y + 40, 196, DIAG_Y + 344
         self.tip(c.create_rectangle(px0, py0, px1, py1, outline=S_EQ, fill=BG),
                  "The power supply's own live readings (Afterburner's MSI PSU plugin).")
-        c.create_text(px0 + 10, py0 + 16, text="PSU1", fill=S_ID, font=F(13, "mono_b"), anchor="w")
+        c.create_text(px0 + 10, py0 + 16, text="PSU1", fill=S_ID, font=F(14, "mono_b"), anchor="w")
         c.create_text(px0 + 10, py0 + 34, text="MPG AI1300TS", fill=S_NAME, font=F(11, "mono_m"), anchor="w")
         for k, lab in enumerate(("OUTPUT", "EFFICIENCY", "TEMPERATURE", "FAN")):
             y = py0 + 84 + k * 60
             c.create_line(px0 + 10, y - 30, px1 - 10, y - 30, fill=GRID)
-            c.create_text(px0 + 10, y - 4, text=lab, fill=S_LBL, font=F(11), anchor="w")
-            self.text(f"psu{k}", px1 - 10, y - 4, "", S_VAL, 18, "mono_m", "e")
+            c.create_text(px0 + 10, y - 4, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w")
+            self.text(f"psu{k}", px1 - 10, y - 4, "", S_VAL, 16, "mono_m", "e")
             self.text(f"psus{k}", px1 - 10, y + 17, "", DIM, 11, "mono", "e")  # today: avg and max (min for efficiency)
         bus_x, bus_y0, bus_y1 = 232, DIAG_Y + 52, DIAG_Y + 312
         c.create_line(px1, DIAG_Y + 194, bus_x, DIAG_Y + 194, fill=S_BUS, width=2 * SCALE)
@@ -1623,8 +1651,8 @@ class App:
                  "PSU +12V output. Must stay 11.6-12.6 V; outside that for 3 fresh samples (about 3 s) raises a warning.")
         by = bus_y0 - 10
         c.create_text(bus_x + 12, by, text="+12V BUS", fill=S_ID, font=F(12, "mono_b"), anchor="w")
-        self.text("bus_u", bus_x + 96, by, "", S_VAL, 15, "mono_m")
-        # the allowed range, styled like the header gauge: 11.3-12.9 V track, safe band, red limits, live needle
+        self.text("bus_u", bus_x + 96, by, "", S_VAL, 16, "mono_m")
+        # the allowed range, styled like the header gauge: 11.3-12.9 V track, safe band, limit ticks, live needle
         rx0, rx1, ry = 420, 650, by  # ends on the cable output lines below
         sx = lambda v: rx0 + (min(max(v, 11.3), 12.9) - 11.3) / 1.6 * (rx1 - rx0)
         self.rail_y = ry
@@ -1635,7 +1663,7 @@ class App:
             c.create_text(sx(v), ry + 15, text=f"{v:.1f}", fill=LIMIT_MARK, font=F(11))
         self.put("u_mark", c.create_rectangle(0, 0, 0, 0, fill=TXT, outline=""))
         self.tip([rail, self.items["u_mark"]], f"+12 V on a 11.3-12.9 V scale. Safe band {V_MIN}-{V_MAX} V "
-                 "between the red ticks; the white needle is now.")
+                 "between the ticks; the white needle is now.")
         for jy in [DIAG_Y + 194] + list(FEEDER_Y.values()):  # junction dots where the PSU feed and each cable join
             c.create_oval(bus_x - 4.5, jy - 4.5, bus_x + 4.5, jy + 4.5, fill=S_BUS, outline="")
         self.rail_sx = sx
@@ -1677,7 +1705,7 @@ class App:
         sy = yf + (len(vals) - 1) / 2 * 17 + 18
         self.spread_y = getattr(self, "spread_y", {})
         self.spread_y[n] = sy
-        c.create_text(296, sy, text="SPREAD", fill=SUB, font=F(10, "cond_b"), anchor="w")
+        c.create_text(296, sy, text="SPREAD", fill=S_LBL, font=F(11, "cond"), anchor="w")
         c.create_rectangle(348, sy - 1.5, 486, sy + 1.5, fill=GRID, outline="")
         self.put(f"spr{n}", c.create_rectangle(348, sy - 4, 348, sy + 4, fill="#5b636b", outline=""))
         self.put(f"sprm{n}", c.create_line(348, sy - 7, 348, sy + 7, fill=TXT, width=1.5 * SCALE))
@@ -1718,14 +1746,14 @@ class App:
         for r, labs in enumerate((("TEMP", "MEMORY", "POWER"), ("FANS", "VRAM", "LOAD"))):
             y = yf - 22 + r * 46
             for col, (lab, dx) in enumerate(zip(labs, GPU_COLS)):
-                lab_i = c.create_text(gx + dx, y - 12, text=lab, fill=S_LBL, font=F(11), anchor="w")
+                lab_i = c.create_text(gx + dx, y - 12, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w")
                 self.text(f"g{g}_{r}{'abc'[col]}", gx + dx, y + 9, "", S_VAL, 16, "mono_m")
                 if r == 0:  # today's highest, right after the TEMP / MEMORY / POWER label ("↑" = max today)
                     lx = gx + dx + (c.bbox(lab_i)[2] - c.bbox(lab_i)[0]) / SCALE + 5  # text is in pixels already
                     self.text(f"g{g}_max{col}", lx, y - 12, "", DIM, 11)
         # what Afterburner has applied: one quiet line under the drawing and the readouts. Placed by place_oc().
         for k, lab in enumerate(("POWER", "CORE", "MEM", "TEMP LIMIT")):
-            self.put(f"g{g}_ocl{k}", c.create_text(664, yf + 68, text=lab, fill=SUB, font=F(11, "cond"), anchor="w"))
+            self.put(f"g{g}_ocl{k}", c.create_text(664, yf + 68, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"))
             self.tip(self.text(f"g{g}_oc{k}", 664, yf + 68, "", S_VAL, 12, "mono"),
                      f"GPU{g}: settings MSI Afterburner has applied (read only). Power limit is % of the card's "
                      f"{GPU_TDP_W} W default (75% = {GPU_TDP_W * 75 // 100} W); offsets are added to stock clocks; "
@@ -1763,7 +1791,7 @@ class App:
         for i, (key, label, unit) in enumerate(rows):
             ty0, ty1 = y0 + 48 + i * 52, y0 + 78 + i * 52  # label row sits clear above the plot and its limit line
             tx0, tx1 = 14, 746 - 52
-            c.create_text(tx0, ty0 - 11, text=label, fill=S_LBL, font=F(11), anchor="w")
+            c.create_text(tx0, ty0 - 11, text=label, fill=S_LBL, font=F(11, "cond"), anchor="w")
             self.text(f"peak{key}", tx1, ty0 - 11, "", TXT2, 11, "mono", "e")
             c.create_line(tx0, ty1, tx1, ty1, fill=GRID)
             self.text(f"top{key}", tx1 + 44, ty0, "", SUB, 10, "mono", "e")
@@ -1775,12 +1803,12 @@ class App:
         # energy
         section(c, 746, y0, W, "03", "Energy", "PSU USB + MSI CENTER", DIM)
         for k, lab in enumerate(("PSU ON FOR", "PSU LIFETIME", "TOTAL ENERGY")):
-            c.create_text(760, y0 + 37 + k * 52, text=lab, fill=S_LBL, font=F(11), anchor="w")
+            c.create_text(760, y0 + 37 + k * 52, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w")
             self.text(f"en{k}", 760, y0 + 58 + k * 52, "", S_VAL, 16, "mono_m")
         today = datetime.date.today()
         self.days = [today - datetime.timedelta(d) for d in range(6, -1, -1)]
         bx0, bx1 = 900, W - 14
-        c.create_text(bx0, y0 + 37, text="ENERGY PER DAY (kWh)", fill=S_LBL, font=F(11), anchor="w")
+        c.create_text(bx0, y0 + 37, text="ENERGY PER DAY (kWh)", fill=S_LBL, font=F(11, "cond"), anchor="w")
         bw = (bx1 - bx0) / 7
         self.ebox = (bx0, bw, y0 + 60, H - 26)  # headroom: the tallest bar's value clears the caption
         c.create_line(bx0, H - 26, bx1, H - 26, fill=LINE)
@@ -1825,16 +1853,10 @@ class App:
         self.show_issue()
         self.c.update_idletasks()  # repaint each region on its own: Tk merges all changes into one box
         self.flow_amps.clear()  # pulses mean live current: none while data is gone, stale or frozen
-        if readings is None:
-            self.set("worst", text="-", fill=DIM)
-            self.set("worst_sub", text="no pin data")
-            hx0, _hx1, hy = self.hbar_x
-            self.move("hbar", (hx0, hy - 3, hx0, hy + 3))  # no data: empty, never a stale reading
-            return
         psu, v12 = self.psu, self.psu.get("+12V")
         stale = age > STALE_S
         self.vcol = V = DIM if stale else S_VAL  # stale values dim instead of looking live, even over a limit
-        every = [(a, n, p) for n, v in self.pins.items() for p, a in v]
+        every = [(a, n, p) for n, v in self.pins.items() for p, a in v] if readings is not None else []
         if every:
             a, n, p = max(every)
             col = level(a, PIN_WARN_A, PIN_MAX_A)
@@ -1848,6 +1870,8 @@ class App:
             self.set("worst_sub", text="no pin data")
             hx0, _hx1, hy = self.hbar_x
             self.move("hbar", (hx0, hy - 3, hx0, hy + 3))  # no data: empty, never a stale reading
+        if readings is None:
+            return
         vals = (f"{num(psu.get('PSU Power Out'))} W", f"{num(psu.get('PSU Efficiency'), 1)} %",
                 f"{num(psu.get('PSU Temperature'))} \u00b0C", f"{num(psu.get('PSU Fan'))} rpm")
         st = self.day_stats.get("psu", {})
@@ -1891,7 +1915,9 @@ class App:
                     px = 348 + 138 * min(pk, 10) / 10
                     self.move(f"pk{n}_{k}", (px, yk - 7, px, yk - 3))
                     pcol = level(pk, PIN_WARN_A, PIN_MAX_A)
-                    self.set(f"pk{n}_{k}", fill=TXT2 if pcol == TXT2 else pcol, state="normal")
+                    # only when it says something: a peak well above now, not a speck at the end of every idle bar
+                    self.set(f"pk{n}_{k}", fill=TXT2 if pcol == TXT2 else pcol,
+                             state="normal" if pk - a >= 0.3 else "hidden")
             if vals and n in getattr(self, "spread_y", {}):
                 amps = [a for _, a in vals]
                 lo, hi, avg, sy = min(amps), max(amps), sum(amps) / len(amps), self.spread_y[n]
@@ -1974,7 +2000,7 @@ class App:
         if any(self.fan_speed.values()) and not getattr(self, "anim_job", None):
             self.anim_t = time.time()
             self.animate()
-        temp, power, used = v.get("GPU Temperature"), v.get("GPU Power"), v.get("GPU Memory Allocated")
+        temp, power = v.get("GPU Temperature"), v.get("GPU Power")
         V = getattr(self, "vcol", S_VAL)
         tcol, pcol = level(temp or 0, 75, 85), level(power or 0, GPU_TDP_W * 0.9, GPU_TDP_W)
         self.set(f"g{g}_0a", text=f"{num(temp)} \u00b0C", fill=V if tcol == TXT2 else tcol)
@@ -2362,6 +2388,58 @@ def selftest():
         os.remove(DAY_FILE) if os.path.exists(DAY_FILE) else None
         DAY_FILE = keep
     assert app.evaluate(volt) == [] and app.evaluate(volt) == [] and len(app.evaluate(volt)) == 1
+    # Afterburner's monitoring memory, rebuilt under a private name: offsets, in-place reads, stale and bad headers
+    global MAHM_NAME, MSI_RECORD
+    k32.CreateFileMappingW.restype = ctypes.c_void_p
+    k32.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                       ctypes.c_wchar_p]
+    def mahm_entry(name, unit, val, gpu):
+        return (name.encode().ljust(260, b"\0") + unit.encode().ljust(1040, b"\0") + struct.pack("<f", val)).ljust(1316, b"\0") \
+            + struct.pack("<II", gpu, 0)
+    ents = [(f"PSU 12VHPWR{c}_{p} current", "A", 4.0, 0) for c in (1, 2) for p in range(1, 7)] + \
+           [("PSU 12V voltage", "V", 12.1, 0), ("GPU1 temperature", "C", 40.0, 0), ("GPU2 power", "W", 3.4e38, 1)]
+    head = lambda sig, n, t: struct.pack("<IIIIIiII", sig, 0x20000, 32, n, 1324, int(t), 2, 1304)
+    body = b"".join(mahm_entry(*e) for e in ents) + b"".join(g.encode().ljust(520, b"\0") + d.encode().ljust(784, b"\0")
+                                                             for g, d in gpus[:2])
+    keep_name, MAHM_NAME = MAHM_NAME, f"SubstashenSelftest{os.getpid()}"
+    fm = k32.CreateFileMappingW(ctypes.c_void_p(-1), None, 4, 0, 32 + len(body), MAHM_NAME)
+    fv = k32.MapViewOfFile(fm, 2, 0, 0, 0)
+    poke = lambda off, data: ctypes.memmove(fv + off, data, len(data))
+    try:
+        assert read_afterburner() is None and _map is None  # nothing written yet: no 'MAHM' signature
+        poke(0, head(0x4D41484D, len(ents), time.time()) + body)
+        got, age, _t = read_afterburner()
+        assert len(got) == 14 and age < 3 and coverage(got, age) is None and check(got) == [], got  # FLT_MAX dropped
+        assert ("GPU [#0]: NVIDIA GeForce RTX 5080: Dell", "GPU Temperature", 40.0, "C") in got
+        poke(32 + 3 * 1324 + 1300, struct.pack("<f", 10.5))  # cable 1 pin 4, read in place through the cached layout
+        f = check(read_afterburner()[0])
+        assert len(f) == 1 and f[0]["where"] == "Cable 1, pin 4" and f[0]["hard"], f
+        poke(0, head(0x4D41484D, len(ents), time.time() - 60))  # Afterburner stopped updating: stale, view let go
+        got, age, _t = read_afterburner()
+        assert len(got) == 14 and age > STALE_S and _map is None, (age, _map)
+        poke(0, head(0x4D41484D, 4000, time.time()))  # entry count past the end of the memory: refused, not read
+        assert read_afterburner() is None and _map is None
+        poke(0, head(0xDEAD, len(ents), time.time()))  # Afterburner's exit marker
+        assert read_afterburner() is None and _map is None
+    finally:
+        _unmap()
+        k32.UnmapViewOfFile(fv)
+        k32.CloseHandle(fm)
+        MAHM_NAME = keep_name
+    # MSI Center's record: unusable days are skipped, never drawn
+    keep_rec, MSI_RECORD = MSI_RECORD, os.path.join(tempfile.gettempdir(), "substashen_selftest_profile.cfg")
+    try:
+        with open(MSI_RECORD, "w", encoding="utf-8") as fh:
+            fh.write("[Data]\nkWh_Total=12.5\n[WeeklyChart]\n11-28-2026=1.5\n11-27-2026=nan\n11-26-2026=-2\nsoon=3\n")
+        assert read_msi_record() == {"kwh_total": 12.5, "daily": {datetime.date(2026, 11, 28): 1.5}}, read_msi_record()
+    finally:
+        os.remove(MSI_RECORD)
+        MSI_RECORD = keep_rec
+    # a program name the code page can't decode must not lose the list of programs to close
+    code, text = run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'| 0 N/A N/A 4242 C+G \\x81\\x8f.exe |')"], 20)
+    assert code == 0 and "4242" in text, (code, text)
+    assert max(abs(a - b) for a, b in zip(fan_path(9, 7, 2, 10, 90, "msi", 9), fan_path(9, 7, 2, 10, 450, "msi", 9))) < 1e-9
+    assert abs(fan_path(9, 7, 2, 10, 90, "msi", 9)[0] - 9) < 1e-9 and abs(fan_path(9, 7, 2, 10, 90, "msi", 9)[1] - 9) < 1e-9
     assert level(5, 6, 8) == TXT2 and level(7, 6, 8) == WARN and level(9, 6, 8) == BAD
     for cmd in (0x41, 0x43, 0xC0, 0xC2, 0xF1, 0xE0):  # fan, zero-fan, OCP, buzzer, save-to-NVRAM: never sendable
         try:
@@ -2378,6 +2456,11 @@ def selftest():
     mem = {}
     assert advisory_checks({}, {"0": 300}, 270, mem, 0, 1) == {} and "cap0" in advisory_checks({}, {"0": 300}, 270, mem, 30, 1)
     assert advisory_checks({}, {"0": 285}, 270, {}, 99, 1) == {}  # within the 20 W margin
+    mem = {}  # power limit left at 100 % (profile not applied): warns after a minute; 75-78 % or n/a never does
+    assert advisory_checks({}, {}, 270, mem, 0, 1, {"0": 100}) == {}
+    assert "lim0" in advisory_checks({}, {}, 270, mem, 60, 1, {"0": 100})
+    assert advisory_checks({}, {}, 270, {}, 999, 1, {"0": 75, "1": None}) == {}
+    assert advisory_checks({}, {}, 270, {"lim0": 0}, 999, 1, {"0": 78}) == {}
     mem, hot = {}, {"2": [(3, 7.5)]}
     assert "heat2_3" not in advisory_checks({"2": [(3, 9.0)]}, {}, 270, {}, 0, 1)  # one spike is not "sustained"
     assert advisory_checks({"1": [(1, 3e5)] + [(p, 4.0) for p in range(2, 7)]}, {}, 270, {}, 0, 600) == {}  # garbage
