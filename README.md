@@ -156,8 +156,8 @@ MSI Center profile file ── kWh history ────────────�
   See [`PSU_PROTOCOL.md`](PSU_PROTOCOL.md) for the decoded protocol.
 - **Afterburner settings** (power limit, clock offsets, temperature limit) come from Afterburner's
   `MACMSharedMemory`, mapped read-only every 5 s, so Substashen can never change them.
-- **Memory temperature** comes from the NVIDIA driver's own thermal-sensor query (NVAPI, read-only) every 5 s,
-  matched to each card by its PCI bus.
+- **Memory temperature and core voltage** come from the NVIDIA driver's own queries (NVAPI, read-only) every 5 s,
+  matched to each card by its PCI bus; if an Afterburner build publishes a voltage sensor, that label wins instead.
 - **Lightweight**: about 0.6% of one CPU core at idle, about 42 MB working set and 23 MB private memory, and
   no GPU memory (it draws on the CPU). Drawing is retained: only changed values are updated, each screen
   region is repainted on its own, animation runs only while something moves, and drawing pauses while minimized.
