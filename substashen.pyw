@@ -300,6 +300,8 @@ def core_voltages():
             if not p:
                 raise OSError("nvapi 0x465f9bcf missing")
             _nv_volt_fn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(p)
+        if _nv_volt_fn is False:  # query missing on this driver: stay quiet instead of failing every tick
+            return {}
         out = {}
         buf = ctypes.create_string_buffer(0x4C)
         struct.pack_into("<I", buf, 0, 1 << 16 | 0x4C)
