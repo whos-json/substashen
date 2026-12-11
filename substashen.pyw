@@ -13,7 +13,7 @@ Run:  pythonw substashen.pyw
       python substashen.pyw --demo         fake data (--demo-fault adds an 8.4 A pin; demo never closes programs)
 Drag to move (remembered). TEST rings the alarm, DATA lists every reading, X closes (asks first).
 """
-import array, collections, ctypes, datetime, json, math, os, re, struct, subprocess, sys, tempfile, threading, time
+import array, collections, ctypes, datetime, gc, json, math, os, re, struct, subprocess, sys, tempfile, threading, time
 import traceback, wave, winsound
 import tkinter as tk
 import tkinter.font as tkfont
@@ -1072,7 +1072,18 @@ class App:
         self.help_text, self.link_now, self.link_idle = None, (None, None), ""
         r.protocol("WM_DELETE_WINDOW", self.ask_quit)
         self.tick()
+        self.root.after(4000, self.lean_memory)  # once start-up has settled: freeze GC, page out unused RAM
         self.animate()
+
+    def lean_memory(self):
+        """Once, after start-up has settled: drop dead generational objects and freeze the rest out of future
+        scans, then let the OS page out unused working-set pages. Nothing drawn or watched changes."""
+        gc.collect()
+        gc.freeze()
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
 
     # --- window: move, resize, minimize; position and size are remembered ---
     def in_grip(self, e):
