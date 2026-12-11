@@ -54,8 +54,11 @@ The warning rules only warn. Only the 8 A rule and the PSU alarm close programs.
   Each pin has its live value, a bar against the 8 A limit and a notch marking today's peak, so a short
   spike stays visible after it has passed. The cable-to-card match is worked out
   automatically from watts.
-  While a cable carries real load (over 3 A), small pulses move along its line to the card, faster with more current.
-- **Line drawings of each card** with fans that turn at their real speed, plus GPU and GDDR7 memory temperature, load, power, fans and VRAM in use; ↑ marks today's highest temperature, memory temperature and power. (RTX 50 cards no longer report a hotspot temperature.)
+  While a cable carries real load, faint dithered dots travel the whole trail: in from the +12 V bus, one strand along each pin
+  conductor at that pin's own rate, and out to the card — uneven sharing shows as uneven motion. The dots are small and
+  dim on purpose, so they never mask the bar readings they ride over.
+- **Line drawings of each card** with fans that turn at their real speed, plus GPU and GDDR7 memory temperature, load,
+  power, live core clock, memory clock and voltage, fans and VRAM in use; ↑ marks today's highest temperature, memory temperature and power. (RTX 50 cards no longer report a hotspot temperature.)
 - **Afterburner settings under each card**: the power limit, core and memory clock offsets and temperature limit Afterburner has applied, read-only from its control memory. *n/a* means the card doesn't expose that setting.
 - **LINK row**: shows *ALL SENSORS OK*, or exactly which data source is missing and a button to fix it.
 - **Last 90 seconds**: the highest pin and each GPU's power over 90 s, auto-scaled.

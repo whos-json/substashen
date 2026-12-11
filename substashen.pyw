@@ -81,6 +81,7 @@ PSU_MAP = {"PSU 12V current": "+12V Current", "PSU 5V current": "+5V Current", "
            "PSU fan speed": "PSU Fan", "PSU 12V voltage": "+12V", "PSU 5V voltage": "+5V", "PSU 3.3V voltage": "+3.3V"}
 GPU_MAP = {"temperature": "GPU Temperature", "usage": "GPU Core Load", "fb usage": "GPU Memory Controller Load",
            "memory usage": "GPU Memory Allocated", "core clock": "GPU Clock", "memory clock": "GPU Memory Clock",
+           "voltage": "GPU Voltage",
            "power": "GPU Power", "power percent": "GPU Power %", "fan speed": "GPU Fan %", "fan tachometer": "GPU Fan1",
            "fan tachometer 2": "GPU Fan2", "bus usage": "GPU Bus Load"}
 BRANDS = {"1028": "Dell", "1462": "MSI", "1043": "ASUS", "3842": "EVGA", "1458": "Gigabyte", "19da": "Zotac",
@@ -121,13 +122,16 @@ def read_afterburner():
     if sig != 0x4D41484D or es < 1320 or gs < 1304 or n > 4096 or ng > 64 or total > size:
         _unmap()  # 'MAHM' gone (Afterburner wrote 0xDEAD on exit) or header mid-rewrite: never read past the view
         return None
-    global _layout
+    global _layout, _names_logged
     key = (hs, n, es, ng, gs)
     # rebuild on a new header, a renamed/moved sensor, or while incomplete (Afterburner may still be filling names in)
     if _layout is None or _layout[0] != key or not _layout[2] or any(ctypes.string_at(view + b, len(raw)) != raw
                                                                      for b, raw, *_ in _layout[1]):
         # map the sensors we use once; every read re-checks their names, so a reordered list is re-mapped
         m = ctypes.string_at(view, total)
+        if not _names_logged:  # once per process: the raw names, so a reading the panel misses can be tracked down
+            _names_logged = True
+            log("MAHM sensors: " + ", ".join(_s(m[b:b + 260]) for b in (hs + i * es for i in range(n))))
         nv = nvidia_cards([(_s(m[b:b + 260]), _s(m[b + 520:b + 780])) for b in (hs + n * es + j * gs for j in range(ng))])
         rows = []
         for i in range(n):
@@ -150,6 +154,7 @@ def read_afterburner():
 
 
 _layout = None  # (header key, [(entry offset, name bytes, sensor, label, unit)], complete)
+_names_logged = False  # one dump of Afterburner's raw sensor names per process, for tracking down readings
 
 
 def nvidia_cards(gpus):
@@ -170,8 +175,13 @@ def classify(name, unit, gpu, nv):
         label = (f"+12V-2x6_{pin.group(1)} Pin{pin.group(2)} Current" if pin
                  else f"12V-2x6_{alarm.group(1)} Alarm" if alarm else PSU_MAP.get(name, name))
         return "MSI PSU", label, "A" if pin else unit
-    if gpu in nv and name.startswith("GPU"):
-        return nv[gpu], GPU_MAP.get(re.sub(r"^GPU\d*\s+", "", name).lower(), name), unit
+    if gpu in nv:
+        stripped = re.sub(r"^GPU\d*\s+", "", name)
+        if name.startswith("GPU") or stripped.lower() == "voltage":  # Afterburner calls it "GPU Voltage" or plain "Voltage"
+            return nv[gpu], GPU_MAP.get(stripped.lower(), name), unit
+        if "volt" in name.lower():  # a voltage sensor under some other name: keep it so the panel can show it
+            log(f"voltage sensor kept under its own name: {name!r}")
+            return nv[gpu], name, unit
     return None
 
 
@@ -221,12 +231,13 @@ class _TS(ctypes.Structure):  # NV_GPU_THERMAL_SENSORS v2 (undocumented NVAPI qu
 
 
 _nvapi, _nvapi_empty = None, 0
+_nv_volt_fn, _nv_by_bus = None, {}  # client-rails query fn and PCI-bus handles, shared with mem_temps()
 
 
 def mem_temps():
     """{PCI bus: GDDR7 temperature} per NVIDIA card from NVAPI's thermal sensors. A read-only query; nothing here
     can change a setting. shortcut: sensor 2 is memory on RTX 50 (NVIDIA dropped hotspot there); older cards differ."""
-    global _nvapi, _nvapi_empty
+    global _nvapi, _nvapi_empty, _nv_by_bus
     if DEMO:
         return {1: 52.0, 3: 55.0}
     try:
@@ -251,6 +262,7 @@ def mem_temps():
                 b = ctypes.c_uint32()
                 if get_bus(hs[k], ctypes.byref(b)) == 0:
                     by_bus[b.value] = hs[k]
+            _nv_by_bus = dict(by_bus)  # core_voltages() matches its readings to cards by the same buses
             _nvapi = (fn(0x65FE3AAD, ctypes.c_void_p, ctypes.POINTER(_TS)), by_bus)
         if not _nvapi:
             return {}
@@ -273,6 +285,36 @@ def mem_temps():
         return {}
 
 
+def core_voltages():
+    """{PCI bus: core voltage in mV} per NVIDIA card from NVAPI's client-rails status (undocumented query,
+    read-only). Afterburner's monitoring memory carries no voltage sensor for these cards, so this is the source."""
+    global _nv_volt_fn
+    try:
+        if not _nv_by_bus:  # mem_temps() on the same tick enumerates the handles; nothing to match against yet
+            return {}
+        if _nv_volt_fn is None:
+            _nv_volt_fn = False
+            qi = ctypes.WinDLL("nvapi64.dll").nvapi_QueryInterface
+            qi.restype, qi.argtypes = ctypes.c_void_p, [ctypes.c_uint32]
+            p = qi(0x465F9BCF)  # ClientVoltRailsGetStatus: versioned struct, current voltage in µV at +0x28
+            if not p:
+                raise OSError("nvapi 0x465f9bcf missing")
+            _nv_volt_fn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(p)
+        out = {}
+        buf = ctypes.create_string_buffer(0x4C)
+        struct.pack_into("<I", buf, 0, 1 << 16 | 0x4C)
+        for bus, h in _nv_by_bus.items():
+            if _nv_volt_fn(h, buf) == 0:
+                mv = struct.unpack_from("<I", buf, 0x28)[0] / 1000
+                if 300 < mv < 2000:  # outside this window the query is dead, not a reading
+                    out[bus] = mv
+        return out
+    except Exception:
+        log("core voltage unavailable:\n" + traceback.format_exc())
+        _nv_volt_fn = False
+        return {}
+
+
 def demo_readings():
     t, r = time.time(), []
     for g, brand, base in ((0, "Dell", 62), (1, "MSI", 38)):
@@ -280,7 +322,8 @@ def demo_readings():
         ld = max(0.0, base + 25 * math.sin(t / 9 + g) + 8 * math.sin(t / 2.3))
         r += [(s, "GPU Temperature", 38 + ld / 3, "\xb0C"), (s, "GPU Core Load", ld, "%"),
               (s, "GPU Memory Controller Load", ld / 2, "%"), (s, "GPU Memory Allocated", 6200, "MB"),
-              (s, "GPU Clock", 2600 + ld, "MHz"), (s, "GPU Memory Clock", 15001, "MHz"), (s, "GPU Power", ld * 3.2, "W"),
+              (s, "GPU Clock", 2600 + ld, "MHz"), (s, "GPU Memory Clock", 15001, "MHz"), (s, "GPU Voltage", 760 + ld / 5, "mV"),
+              (s, "GPU Power", ld * 3.2, "W"),
               (s, "GPU Power %", ld * 0.9, "%"), (s, "GPU Fan %", 30 + ld / 3, "%"), (s, "GPU Fan1", 900 + ld * 10, "RPM"),
               (s, "GPU Fan2", 860 + ld * 10, "RPM"), (s, "GPU1 power limit", 1.0 if ld > 80 else 0.0, ""),
               (s, "GPU1 voltage limit", 0.0, "")]
@@ -916,10 +959,10 @@ def home_monitor():
 
 # ---------- layout: a landscape band for the top of the portrait monitor ----------
 W, HEAD_H, LINK_H = 1120, 40, 26
-DIAG_Y, DIAG_H = HEAD_H + LINK_H, 364      # one-line diagram
+DIAG_Y, DIAG_H = HEAD_H + LINK_H, 400      # one-line diagram
 LOW_Y, LOW_H = DIAG_Y + DIAG_H, 196        # rails / trends / energy
 H = LOW_Y + LOW_H
-FEEDER_Y = {"1": DIAG_Y + 116, "2": DIAG_Y + 272}
+FEEDER_Y = {"1": DIAG_Y + 116, "2": DIAG_Y + 292}
 MEM_WARN_C, MEM_MAX_C = 90, 100  # GDDR7: amber from 90 degC, red from 100 (it throttles around 105)
 PSU_KEYS = ("PSU Power Out", "PSU Efficiency", "PSU Temperature", "PSU Fan")
 GPU_COLS = (0, 98, 178)  # x offsets of the three GPU readout columns; fits "1,622 rpm" and "POWER ↑280"
@@ -935,7 +978,11 @@ LINK_HELP = ("MSI Afterburner: LIVE while its data is fresh; shows the age when 
 S_BUS, S_ID, S_NAME, S_LBL, S_VAL, S_EQ = "#8e9aa6", "#5cc8ee", "#9aa3ab", "#8d969e", "#e2e6ea", "#3a7a90"
 # current flow: short pulses inside the feed lines, a shade lighter than the wire, so they read as motion in
 # the conductor rather than objects on it; peripheral, never competing with the numbers or the alarm colours
-FLOW, FLOW_GAP, FLOW_MIN_A = "#b9c2cb", 26, 3.0  # dots move only while a cable carries real load
+FLOW, FLOW_GAP, FLOW_MIN_A = "#848d97", 34, 3.0  # faint dithered dots, spaced wide so they never mask the readings; move only while a cable carries real load
+FLOW_STRAND_MIN_A = 0.4  # a single pin conductor starts showing pulses below this, so sharing is visible
+# blade animation: deg/s proportional to rpm, full tilt at FAN_FULL_RPM runs at the aliasing ceiling —
+# half the blade gap per frame (Dell 11 blades = 16.4 deg) at the 12 fps frame rate, so fans never strobe backwards
+FAN_FULL_RPM, FAN_MAX_DPS, FAN_MIN_DPS = 3000, 190, 10
 BAR_OK = "#6f7a84"  # a pin bar that is fine: neutral, so amber/red ones stand out
 
 
@@ -1001,7 +1048,7 @@ class App:
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=90))
         self.runtime, self.record, self.usb_ok, self.usb_thread, self.last_usb = None, {}, None, None, 0.0
         self.oc, self.oc_at = {}, 0.0  # Afterburner's applied clocks/limits, re-read every 5 s
-        self.memt = {}  # PCI bus -> GDDR7 temperature, re-read with them
+        self.memt, self.volt = {}, {}  # PCI bus -> GDDR7 temperature / core mV, re-read with them
         self.pins, self.psu, self.gpus, self.popup, self.popup_sev, self.popup_items = {}, {}, {}, None, 0, []
         self.snooze_until, self.snooze_sev = 0, 0
         self.streak, self.arrivals = collections.Counter(), collections.deque(maxlen=11)
@@ -1261,7 +1308,7 @@ class App:
         if readings is not None:  # stale or frozen values must not feed the warn rules or the day's peaks
             self.collect(readings, fresh=age <= STALE_S and not (reason or "").startswith("PSU readings frozen"))
             if now - self.oc_at >= 5:
-                self.oc, self.oc_at, self.memt = read_oc(), now, mem_temps()
+                self.oc, self.oc_at, self.memt, self.volt = read_oc(), now, mem_temps(), core_voltages()
         self.last_frame, self.last_ok = (readings, faults, age), now
         if self.visible():  # hidden behind an alert or minimized: skip the drawing work
             self.render(self.last_frame)
@@ -1670,12 +1717,16 @@ class App:
         for n, yf in FEEDER_Y.items():
             self.build_feeder(n, yf, bus_x)
 
-    def flow_path(self, key, y, segs):
-        """Small dots along a feed line (moved by animate) so a loaded cable visibly carries current."""
-        length = sum(b - a for a, b in segs)
-        dots = [self.c.create_rectangle(0, 0, 0, 0, fill=FLOW, outline="", state="hidden")
-                for _ in range(int(length // FLOW_GAP) + 1)]
-        self.flow_specs.append((key, y, segs, length, dots))
+    def flow_path(self, key, skey, pts, gate, base, slope):
+        """Dots travelling a polyline (moved by animate) so a loaded cable visibly carries current.
+        skey names the strand's current in flow_amps; gate/base/slope are its motion envelope."""
+        cum, total = [0.0], 0.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            total += math.hypot(x1 - x0, y1 - y0)
+            cum.append(total)
+        dots = [self.c.create_oval(0, 0, 0, 0, fill=FLOW, outline="", state="hidden", stipple="gray50")
+                for _ in range(int(total // FLOW_GAP) + 1)]
+        self.flow_specs.append((key, skey, pts, cum, total, dots, gate, base, slope))
 
     def build_feeder(self, n, yf, bus_x):
         c = self.c
@@ -1700,6 +1751,9 @@ class App:
             c.create_line(lim, yk - 6, lim, yk + 6, fill=LIMIT_MARK, width=1.5 * SCALE)
             self.text(f"val{n}_{k}", 550, yk, "", S_VAL, 13, "mono_m", "e")
             self.tip([row, self.items[f"bar{n}_{k}"], self.items[f"val{n}_{k}"]], help_txt)
+            # one strand per conductor: pulses at this pin's own rate, so uneven sharing is visible as motion
+            self.flow_path(f"p{n}_{pin}", (n, pin), [(292, yf), (308, yk), (556, yk), (572, yf)],
+                           FLOW_STRAND_MIN_A, 2, 1.6)
         # balance: a band from this cable's lowest to highest pin. Narrow = pins share evenly; wide = one pin
         # carries more than its share, the pattern that comes before a connector overheats.
         sy = yf + (len(vals) - 1) / 2 * 17 + 18
@@ -1718,8 +1772,9 @@ class App:
                 c.create_text(348 + 138 * amps / 10, sy + 16, text=f"{amps} A" if amps == 10 else str(amps),
                               fill=LIMIT_MARK if amps == 8 else DIM, font=F(11))
         c.create_line(572, yf, 650, yf, fill=S_BUS, width=2 * SCALE)
-        # cable -> card only: the busiest-looking part of the drawing stays still, and it costs ~1% CPU under load
-        self.flow_path(n, yf, [(572, 650)])
+        # the whole trail in motion: in from the bus, through the six conductors above, out to the card
+        self.flow_path(f"i{n}", (n, "tr"), [(bus_x, yf), (292, yf)], FLOW_MIN_A, 3, 0.5)
+        self.flow_path(f"o{n}", (n, "out"), [(572, yf), (650, yf)], FLOW_MIN_A, 3, 0.5)
         self.text(f"fi{n}", 588, yf - 15, "", S_VAL, 13, "mono_m")  # cable total current, above the line
         self.text(f"fp{n}", 588, yf + 15, "", S_VAL, 13, "mono_m")  # and the watts it carries, below
         self.tip([self.items[f"fi{n}"], self.items[f"fp{n}"]], f"Cable {n} total: current and watts delivered to the card.")
@@ -1735,14 +1790,14 @@ class App:
                              [self.fan_angle[(g, i)] for i in range(3)])
         self.fan_specs += [((g, i), *spec) for i, spec in enumerate(specs)]
         gx = 858
-        self.tip(c.create_text(gx, yf - 52, text=f"GPU{g}", fill=S_ID, font=F(14, "mono_b"), anchor="w"),
+        self.tip(c.create_text(gx, yf - 60, text=f"GPU{g}", fill=S_ID, font=F(14, "mono_b"), anchor="w"),
                  f"GPU{g}: MEMORY = its GDDR7 memory temperature, amber from {MEM_WARN_C} °C. RTX 50 cards have no hotspot "
-                 f"sensor. ↑ = today's highest. Clocks and every other reading are in DATA.")
+                 f"sensor. ↑ = today's highest. Core clock, memory clock and voltage are shown below the readouts; everything else is in DATA.")
         # card model above its drawing; the cards don't report a model name, so settings.json "gpu_models" can set it
         gm = self.settings.get("gpu_models")
         model = gm.get(brand) if isinstance(gm, dict) else None  # hand-edited: anything but text is ignored
         model = model.strip() if isinstance(model, str) and model.strip() else f"{brand} GeForce RTX 5080"
-        c.create_text(752, yf - 52, text=model.upper(), fill=S_NAME, font=F(11, "mono_m"))
+        c.create_text(664, yf - 46, text=model.upper(), fill=S_NAME, font=F(11, "mono_m"))
         for r, labs in enumerate((("TEMP", "MEMORY", "POWER"), ("FANS", "VRAM", "LOAD"))):
             y = yf - 22 + r * 46
             for col, (lab, dx) in enumerate(zip(labs, GPU_COLS)):
@@ -1751,16 +1806,23 @@ class App:
                 if r == 0:  # today's highest, right after the TEMP / MEMORY / POWER label ("↑" = max today)
                     lx = gx + dx + (c.bbox(lab_i)[2] - c.bbox(lab_i)[0]) / SCALE + 5  # text is in pixels already
                     self.text(f"g{g}_max{col}", lx, y - 12, "", DIM, 11)
+        # live core / memory clock and voltage: what the card runs right now, between the readouts and the settings row
+        for k, (lab, tip) in enumerate((("CORE CLK", f"GPU{g}: live core clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
+                                        ("MEM CLK", f"GPU{g}: live memory clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
+                                        ("VOLTAGE", f"GPU{g}: live core voltage in millivolts. From MSI Afterburner when it publishes one; otherwise read straight from the card via NVAPI."))):
+            cx, cy = 664 + k * 158, yf + 58
+            self.tip(c.create_text(cx, cy, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"), tip)
+            self.text(f"g{g}_clk{k}", cx + font(11, "cond").measure(lab) / SCALE + 8, cy, "", S_VAL, 12, "mono")
         # what Afterburner has applied: one quiet line under the drawing and the readouts. Placed by place_oc().
         for k, lab in enumerate(("POWER", "CORE", "MEM", "TEMP LIMIT")):
-            self.put(f"g{g}_ocl{k}", c.create_text(664, yf + 68, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"))
-            self.tip(self.text(f"g{g}_oc{k}", 664, yf + 68, "", S_VAL, 12, "mono"),
+            self.put(f"g{g}_ocl{k}", c.create_text(664, yf + 86, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"))
+            self.tip(self.text(f"g{g}_oc{k}", 664, yf + 86, "", S_VAL, 12, "mono"),
                      f"GPU{g}: settings MSI Afterburner has applied (read only). Power limit is % of the card's "
                      f"{GPU_TDP_W} W default (75% = {GPU_TDP_W * 75 // 100} W); offsets are added to stock clocks; "
                      f"n/a = this card doesn't expose it.")
         self.oc_gx = gx
         self.oc_y = getattr(self, "oc_y", {})
-        self.oc_y[g] = yf + 68
+        self.oc_y[g] = yf + 86
 
     def place_oc(self, g, y):
         """Lay out the settings row from what it shows: MEM and TEMP LIMIT on the first two readout columns when
@@ -1900,7 +1962,9 @@ class App:
             total = sum(a for _, a in vals)
             self.set(f"fi{n}", text=f"{total:.1f} A" if vals else "-", fill=V if vals else DIM)
             if not (stale or (self.reason or "").startswith("PSU readings frozen")):
-                self.flow_amps[n] = total
+                self.flow_amps[(n, "tr")] = self.flow_amps[(n, "out")] = total
+                for _pin, a in vals:
+                    self.flow_amps[(n, _pin)] = a
             self.set(f"fp{n}", text=f"{total * v12:,.0f} W" if vals and v12 else "-", fill=V if vals else DIM)
             for k, (_pin, a) in enumerate(vals):
                 col = level(a, PIN_WARN_A, PIN_MAX_A)
@@ -1935,7 +1999,7 @@ class App:
             if gpu:
                 self.update_gpu(g, gpu["v"])
                 self.c.update_idletasks()
-        if any(a >= FLOW_MIN_A for a in self.flow_amps.values()) and not getattr(self, "anim_job", None):
+        if any(a >= FLOW_STRAND_MIN_A for a in self.flow_amps.values()) and not getattr(self, "anim_job", None):
             self.anim_t = time.time()
             self.animate()
         if self.view != "full":  # trend and energy rows aren't drawn
@@ -1994,9 +2058,9 @@ class App:
         rpm = (v.get("GPU Fan1") or 0, v.get("GPU Fan2", v.get("GPU Fan1")) or 0)
         for i in range(3):
             r = rpm[i == 1]
-            # deg/s on screen. Real rpm would alias into a strobe; this stays under half the blade spacing per frame
-            # (11 blades = 33 deg apart; fans alone run at 8 fps, 12 with flow) while still reading faster as they speed up.
-            self.fan_speed[(g, i)] = 0.0 if r <= 0 else 30 + 90 * min(r, 3000) / 3000  # max 120 deg/s
+            # deg/s on screen, in proportion to the real rpm: a fast fan visibly outruns a slow one, up to the
+            # aliasing ceiling where half the blade gap per frame would make them appear to turn backwards
+            self.fan_speed[(g, i)] = 0.0 if r <= 0 else min(FAN_MAX_DPS, max(FAN_MIN_DPS, r * FAN_MAX_DPS / FAN_FULL_RPM))
         if any(self.fan_speed.values()) and not getattr(self, "anim_job", None):
             self.anim_t = time.time()
             self.animate()
@@ -2013,6 +2077,15 @@ class App:
         load, vram = v.get("GPU Core Load"), v.get("GPU Memory Allocated")
         self.set(f"g{g}_1c", text=f"{num(load)}%" if load is not None else "-", fill=V if load is not None else DIM)
         self.set(f"g{g}_1b", text=f"{vram / 1024:.1f} GB" if vram is not None else "-", fill=V if vram is not None else DIM)
+        cc, mc = v.get("GPU Clock"), v.get("GPU Memory Clock")
+        self.set(f"g{g}_clk0", text=f"{num(cc)} MHz" if cc is not None else "-", fill=V if cc is not None else DIM)
+        self.set(f"g{g}_clk1", text=f"{num(mc)} MHz" if mc is not None else "-", fill=V if mc is not None else DIM)
+        # Afterburner names this sensor a little differently across versions; take any non-limit voltage reading,
+        # else the NVAPI client-rails query (this Afterburner build publishes no voltage sensor at all)
+        volt = next((x for k, x in v.items() if "voltage" in k.lower() and "limit" not in k.lower()), None)
+        if volt is None:
+            volt = self.volt.get((self.oc.get(g) or {}).get("bus"))
+        self.set(f"g{g}_clk2", text=f"{volt:.0f} mV" if volt is not None else "-", fill=V if volt is not None else DIM)
         tmax = self.day_stats.setdefault("gpu_tmax", {})
         if temp is not None:
             tmax[g] = max(tmax.get(g, temp), temp)
@@ -2065,7 +2138,7 @@ class App:
         """Turns the fan blades between full redraws; idles while the fans are stopped."""
         now = time.time()
         dt, self.anim_t = min(now - self.anim_t, 0.2), now
-        moving = flowing = False
+        moving = False
         if self.visible():
             try:
                 for key, cx, cy, rh, r, item, style in self.fan_specs:
@@ -2082,27 +2155,30 @@ class App:
             except tk.TclError:  # items were replaced by a redraw mid-loop
                 pass
             try:
-                for key, y, segs, length, dots in self.flow_specs:
-                    if self.flow_amps.get(key, 0.0) < FLOW_MIN_A:  # idle: still, and no redraw at all
+                for key, skey, pts, cum, total, dots, gate, base, slope in self.flow_specs:
+                    amps = self.flow_amps.get(skey, 0.0)
+                    if amps < gate:  # idle strand: still, and no redraw at all
                         if self.flow_phase.pop(key, None) is not None:
                             self.flow_shown.discard(key)
                             for item in dots:
                                 self.c.itemconfig(item, state="hidden")
                         continue
-                    moving = flowing = True
-                    # calm: 3-27 layout units/s from light to full load, well under half the gap per frame
-                    amps = self.flow_amps[key]
-                    ph = self.flow_phase[key] = (self.flow_phase.get(key, 0.0) + (3 + min(amps, 48) / 2) * dt) % FLOW_GAP
+                    moving = True
+                    # calm: units/s from light to full load on this strand, well under half the gap per frame
+                    ph = self.flow_phase[key] = (self.flow_phase.get(key, 0.0) + (base + min(amps, 48) * slope) * dt) % total
                     for i, item in enumerate(dots):
-                        d = ph + i * FLOW_GAP
-                        for a, b in segs:
-                            if d <= b - a:
-                                x = a + d
-                                self.c.coords(item, (x - 3) * SCALE, (y - 1) * SCALE, (x + 3) * SCALE, (y + 1) * SCALE)
+                        d = (ph + i * FLOW_GAP) % total
+                        for j in range(len(cum) - 1):
+                            if d <= cum[j + 1]:
+                                t = (d - cum[j]) / max(cum[j + 1] - cum[j], 1e-9)
+                                x = pts[j][0] + (pts[j + 1][0] - pts[j][0]) * t
+                                y = pts[j][1] + (pts[j + 1][1] - pts[j][1]) * t
                                 break
-                            d -= b - a
-                        else:  # past the end: park it out of sight instead of toggling state every frame
-                            self.c.coords(item, -9, -9, -9, -9)
+                        else:  # floating point at the very end: land on the last point
+                            x, y = pts[-1]
+                        s = min(1.0, min(d, total - d) / 10)  # taper both ends: pulses fade in and out, never pop
+                        r = 1.2 * s  # small soft dots: current you notice at the edge of vision, never over the bars
+                        self.c.coords(item, (x - r) * SCALE, (y - r) * SCALE, (x + r) * SCALE, (y + r) * SCALE)
                     if key not in self.flow_shown:  # first frame after idle
                         self.flow_shown.add(key)
                         for item in dots:
@@ -2111,9 +2187,9 @@ class App:
             except tk.TclError:
                 pass
         # stops completely when nothing moves; update restarts it when current or a fan starts.
-        # Fans alone run at 8 fps: at most 15 deg a frame, under half the blade gap (Dell 11 blades = 16.4 deg),
-        # so they never appear to turn backwards; dt keeps the speed right.
-        self.anim_job = self.root.after(83 if flowing else 125, self.animate) if moving else None
+        # 12 fps for everything that moves: at most 16 deg a frame (FAN_MAX_DPS), under half the blade gap
+        # (Dell 11 blades = 16.4 deg), so they never appear to turn backwards; dt keeps the speed right.
+        self.anim_job = self.root.after(83, self.animate) if moving else None
 
     # --- alerts ---
     def test_alert(self):
@@ -2397,7 +2473,8 @@ def selftest():
         return (name.encode().ljust(260, b"\0") + unit.encode().ljust(1040, b"\0") + struct.pack("<f", val)).ljust(1316, b"\0") \
             + struct.pack("<II", gpu, 0)
     ents = [(f"PSU 12VHPWR{c}_{p} current", "A", 4.0, 0) for c in (1, 2) for p in range(1, 7)] + \
-           [("PSU 12V voltage", "V", 12.1, 0), ("GPU1 temperature", "C", 40.0, 0), ("GPU2 power", "W", 3.4e38, 1)]
+           [("PSU 12V voltage", "V", 12.1, 0), ("GPU1 temperature", "C", 40.0, 0), ("GPU2 power", "W", 3.4e38, 1),
+            ("Voltage", "mV", 805.0, 0)]
     head = lambda sig, n, t: struct.pack("<IIIIIiII", sig, 0x20000, 32, n, 1324, int(t), 2, 1304)
     body = b"".join(mahm_entry(*e) for e in ents) + b"".join(g.encode().ljust(520, b"\0") + d.encode().ljust(784, b"\0")
                                                              for g, d in gpus[:2])
@@ -2409,14 +2486,15 @@ def selftest():
         assert read_afterburner() is None and _map is None  # nothing written yet: no 'MAHM' signature
         poke(0, head(0x4D41484D, len(ents), time.time()) + body)
         got, age, _t = read_afterburner()
-        assert len(got) == 14 and age < 3 and coverage(got, age) is None and check(got) == [], got  # FLT_MAX dropped
+        assert len(got) == 15 and age < 3 and coverage(got, age) is None and check(got) == [], got  # FLT_MAX dropped
         assert ("GPU [#0]: NVIDIA GeForce RTX 5080: Dell", "GPU Temperature", 40.0, "C") in got
+        assert ("GPU [#0]: NVIDIA GeForce RTX 5080: Dell", "GPU Voltage", 805.0, "mV") in got  # plain "Voltage" kept
         poke(32 + 3 * 1324 + 1300, struct.pack("<f", 10.5))  # cable 1 pin 4, read in place through the cached layout
         f = check(read_afterburner()[0])
         assert len(f) == 1 and f[0]["where"] == "Cable 1, pin 4" and f[0]["hard"], f
         poke(0, head(0x4D41484D, len(ents), time.time() - 60))  # Afterburner stopped updating: stale, view let go
         got, age, _t = read_afterburner()
-        assert len(got) == 14 and age > STALE_S and _map is None, (age, _map)
+        assert len(got) == 15 and age > STALE_S and _map is None, (age, _map)
         poke(0, head(0x4D41484D, 4000, time.time()))  # entry count past the end of the memory: refused, not read
         assert read_afterburner() is None and _map is None
         poke(0, head(0xDEAD, len(ents), time.time()))  # Afterburner's exit marker
