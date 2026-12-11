@@ -2185,7 +2185,7 @@ class App:
                         self.flow_shown.add(key)
                         for item in dots:
                             self.c.itemconfig(item, state="normal")
-                    self.c.update_idletasks()  # repaint this thin strip on its own, not one box around all of them
+                self.c.update_idletasks()  # one flush per frame: Tk still repaints only the dirty regions
             except tk.TclError:
                 pass
         # stops completely when nothing moves; update restarts it when current or a fan starts.
