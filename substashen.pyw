@@ -167,6 +167,9 @@ def nvidia_cards(gpus):
     return nv
 
 
+_kept_volt_logged = set()  # voltage sensors kept under their own name: logged once, not per re-classify
+
+
 def classify(name, unit, gpu, nv):
     """Afterburner name -> (sensor, label, unit) the panel uses, or None for sensors it ignores."""
     if name.startswith("PSU "):
@@ -180,7 +183,9 @@ def classify(name, unit, gpu, nv):
         if name.startswith("GPU") or stripped.lower() == "voltage":  # Afterburner calls it "GPU Voltage" or plain "Voltage"
             return nv[gpu], GPU_MAP.get(stripped.lower(), name), unit
         if "volt" in name.lower():  # a voltage sensor under some other name: keep it so the panel can show it
-            log(f"voltage sensor kept under its own name: {name!r}")
+            if name not in _kept_volt_logged:  # an incomplete layout re-classifies every second: log each name once
+                _kept_volt_logged.add(name)
+                log(f"voltage sensor kept under its own name: {name!r}")
             return nv[gpu], name, unit
     return None
 
@@ -690,9 +695,9 @@ def _psu_transact(cmd, ms):
         try:
             if _hid_io(h, _k.WriteFile, (ctypes.c_ubyte * 65)(0, 0x51, cmd), ms) != 65:  # report 0, READ, command
                 return None
-            end, buf = time.time() + ms / 1000, (ctypes.c_ubyte * 65)()
-            while time.time() < end:
-                if not _hid_io(h, _k.ReadFile, buf, max(1, int((end - time.time()) * 1000))):
+            end, buf = time.monotonic() + ms / 1000, (ctypes.c_ubyte * 65)()
+            while time.monotonic() < end:
+                if not _hid_io(h, _k.ReadFile, buf, max(1, int((end - time.monotonic()) * 1000))):
                     return None
                 b = bytes(buf)
                 if b[1] == 0x51 and b[2] == cmd:  # other programs' replies share the pipe: match the echo
@@ -763,6 +768,10 @@ TXT, TXT2, SUB, DIM = "#eceef0", "#cdd2d7", "#aab2b9", "#7a838c"
 OK, WARN, BAD = "#4fd18b", "#ffb020", "#ff453a"
 LIMIT_MARK = "#8a929a"  # static limit ticks: neutral at rest, so red only ever means over a limit now
 GOLD = "#6e6446"  # card edge fingers: muted so nothing normal looks like caution amber
+SAFE_BAND = "#2a3036"  # allowed range inside a gauge
+IDLE_BAND = "#5b636b"  # spread band at rest
+LOGO_EDGE = "#c4ccd4"  # logo bus bars and breaker windows
+BTN_ON = "#202834"  # lit toggle button
 FONT = {"mono": "Consolas", "mono_m": "Consolas", "mono_b": "Consolas", "cond": "Segoe UI", "cond_b": "Segoe UI"}
 SCALE = 1.0  # Windows display scaling (1.25 at 125 %). Layout is written at 100 %, then canvas.scale()d.
 _fonts = {}
@@ -808,17 +817,34 @@ def section(c, x0, y0, x1, code, title, right="", right_color=SUB):
         c.create_text(x1 - 14, y0 + 16, text=right, fill=right_color, font=F(11, "cond"), anchor="e")
 
 
-def button(c, x1, y, text, cmd, fg=SUB, fill=PANEL, edge=LINE, size=10, hover=None):
+HOT = set()  # buttons under the pointer: drives the hand cursor without fighting the grip/header cursors
+
+
+def button(c, x1, y, text, cmd, fg=SUB, fill=PANEL, edge=LINE, size=10, hover=None, store=None):
     """Right-aligned rectangular text button; returns its left edge."""
     w = font(size, "mono_m").measure(text) / SCALE + 16
     r = c.create_rectangle(x1 - w, y - 11, x1, y + 11, fill=fill, outline=edge)
     t = c.create_text(x1 - w / 2, y, text=text, fill=fg, font=F(size, "mono_m"))
+
+    def enter(e):
+        HOT.add(r)
+        c.itemconfig(r, outline=SUB)
+        c.config(cursor="hand2")
+
+    def leave(e):
+        HOT.discard(r)
+        c.itemconfig(r, outline=edge)
+        if not HOT:
+            c.config(cursor="")
+
     for item in (r, t):
         c.tag_bind(item, "<Button-1>", lambda e: cmd())
-        c.tag_bind(item, "<Enter>", lambda e: c.itemconfig(r, outline=SUB))
-        c.tag_bind(item, "<Leave>", lambda e: c.itemconfig(r, outline=edge))
+        c.tag_bind(item, "<Enter>", enter)
+        c.tag_bind(item, "<Leave>", leave)
         if hover:
             hover(item)
+    if store is not None:
+        store["rect"], store["text"] = r, t
     return x1 - w
 
 
@@ -827,7 +853,7 @@ def draw_rail(c, x0, x1, y, val, h=4):
     lo, hi = 11.3, 12.9
     sx = lambda v: x0 + (min(max(v, lo), hi) - lo) / (hi - lo) * (x1 - x0)
     c.create_rectangle(x0, y, x1, y + h, fill=GRID, outline="")
-    c.create_rectangle(sx(V_MIN), y, sx(V_MAX), y + h, fill="#2a3036", outline="")
+    c.create_rectangle(sx(V_MIN), y, sx(V_MAX), y + h, fill=SAFE_BAND, outline="")
     for v in (V_MIN, V_MAX):
         c.create_line(sx(v), y - 2, sx(v), y + h + 2, fill=SUB)
     if val is not None:
@@ -855,7 +881,7 @@ def draw_pins(c, x0, x1, bt, bb, pins, size=10, volts=None, alarms=None):
             bx0, bx1 = gx + k * bw + bw * 0.18, gx + (k + 1) * bw - bw * 0.18
             col = level(a, PIN_WARN_A, PIN_MAX_A)
             if a > 0.02:
-                c.create_rectangle(bx0, ay(a), bx1, bb, fill=col if col != TXT2 else "#5b636b", outline="")
+                c.create_rectangle(bx0, ay(a), bx1, bb, fill=col if col != TXT2 else IDLE_BAND, outline="")
             c.create_text((bx0 + bx1) / 2, ay(a) - size * 0.9, text=f"{a:.2f}", fill=col, font=F(size - 1))
             c.create_text((bx0 + bx1) / 2, bb + size * 1.1, text=f"P{pin}", fill=SUB, font=F(size - 1))
         cable = re.search(r"(\d+)$", name)  # pins are keyed by cable number
@@ -960,16 +986,16 @@ def home_monitor():
 
 
 # ---------- layout: a landscape band for the top of the portrait monitor ----------
-W, HEAD_H, LINK_H = 1120, 40, 26
+W, HEAD_H, LINK_H = 1200, 40, 26
 DIAG_Y, DIAG_H = HEAD_H + LINK_H, 400      # one-line diagram
 LOW_Y, LOW_H = DIAG_Y + DIAG_H, 196        # rails / trends / energy
 H = LOW_Y + LOW_H
 FEEDER_Y = {"1": DIAG_Y + 116, "2": DIAG_Y + 292}
 MEM_WARN_C, MEM_MAX_C = 90, 100  # GDDR7: amber from 90 degC, red from 100 (it throttles around 105)
 PSU_KEYS = ("PSU Power Out", "PSU Efficiency", "PSU Temperature", "PSU Fan")
-GPU_COLS = (0, 98, 178)  # x offsets of the three GPU readout columns; fits "1,622 rpm" and "POWER ↑280"
+GPU_COLS = (0, 122, 244)  # x offsets of the three GPU readout columns; fits "1,622 rpm" and "POWER ↑280"
 AB_EXE = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "MSI Afterburner", "MSIAfterburner.exe")
-# SCADA one-line conventions: yellow busbars, cyan equipment IDs, magenta names, muted-red measurement labels,
+# SCADA one-line conventions: yellow busbars, cyan equipment IDs, grey names, muted-red measurement labels,
 # green values. A real alarm is bright red (BAD), so it never blends with the labels.
 LINK_HELP = ("MSI Afterburner: LIVE while its data is fresh; shows the age when it stalls.",
              "GPUs seen in Afterburner's data (2 expected).",
@@ -1032,16 +1058,17 @@ class App:
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<B1-Motion>", self.drag)
         c.bind("<ButtonRelease-1>", self.release)
-        c.bind("<Motion>", lambda e: c.config(cursor="size_nw_se" if self.in_grip(e) else ""))
+        c.bind("<Motion>", lambda e: c.config(cursor="size_nw_se" if self.in_grip(e) else
+                                              "hand2" if HOT else "fleur" if e.y < HEAD_H * SCALE else ""))
         c.bind("<Double-Button-1>", lambda e: self.toggle_view() if e.y < HEAD_H * SCALE else None)
         c.bind("<Enter>", lambda e: r.attributes("-alpha", 1.0))
         c.bind("<Leave>", lambda e: r.attributes("-alpha", self.idle_alpha))
         r.bind("<Key>", self.on_key)  # keys work once the panel has been clicked (it takes focus on click)
         r.attributes("-alpha", self.idle_alpha)
-        self.resizing, self.zoom_job, self.started = False, None, time.time()
-        self.warnings, self.adv_mem, self.last_collect, self.last_tick = {}, {}, None, time.time()
+        self.resizing, self.zoom_job, self.started = False, None, time.monotonic()
+        self.warnings, self.adv_mem, self.last_collect, self.last_tick = {}, {}, None, time.monotonic()
         self.recent = collections.deque(maxlen=8)  # recent incidents, shown in the DATA view
-        self.day_stats, self.day_saved = self.load_day(), time.time()
+        self.day_stats, self.day_saved = self.load_day(), time.monotonic()
         self.table = tk.Text(r, bg=BG, fg=TXT2, font=(FONT["mono"], -round(11 * SCALE)), bd=0, width=120, height=34,
                              highlightthickness=1, highlightbackground=LINE, padx=14, pady=10)
         self.table.tag_config("h", foreground=SUB)
@@ -1055,12 +1082,13 @@ class App:
         self.snooze_until, self.snooze_sev = 0, 0
         self.streak, self.arrivals = collections.Counter(), collections.deque(maxlen=11)
         self.unprotected_since, self.offline_alerted, self.reason = None, False, None
-        self.frozen = (None, time.time())
+        self.resume_logged = False  # one RESUME event per stall episode, not one per stalled tick
+        self.frozen = (None, time.monotonic())
         self.last_kill, self.kill_thread, self.closed, self.failed, self.kill_gen = 0, None, set(), set(), 0
-        self.confirm_until, self.error, self.last_frame, self.last_ok = 0, None, None, time.time()
+        self.confirm_until, self.error, self.last_frame, self.last_ok = 0, None, None, time.monotonic()
         self.fan_specs, self.fan_speed, self.fan_vis, self.fan_angle = [], {}, {}, collections.defaultdict(float)
         self.flow_specs, self.flow_amps, self.flow_phase, self.flow_shown = [], {}, {}, set()
-        self.anim_t, self.flash_items, self.flash_on = time.time(), [], True
+        self.anim_t, self.flash_items, self.flash_on = time.monotonic(), [], True
         try:
             self.cable_map = dict(self.settings.get("cable_map") or {})
             if set(self.cable_map) != {"1", "2"} or set(self.cable_map.values()) != {"0", "1"}:
@@ -1185,7 +1213,7 @@ class App:
         return not self.popup and self.root.state() == "normal"
 
     def ask_quit(self):
-        self.confirm_until = time.time() + 6  # the header turns into a "stop protection?" prompt for 6 s
+        self.confirm_until = time.monotonic() + 6  # the header turns into a "stop protection?" prompt for 6 s
         self.root.after(6100, lambda: self.render(self.last_frame))
         self.render(self.last_frame)
 
@@ -1226,13 +1254,18 @@ class App:
 
     # --- loop: nothing in here may stop the next tick from being scheduled ---
     def tick(self):
-        now = time.time()
+        now = time.monotonic()
         gap, self.last_tick = now - self.last_tick, now
         if gap > 5:  # the PC slept or the app stalled: nothing was checked meanwhile; restart the timers cleanly
-            self.event("RESUME", f"no checks for {gap:.0f} s (sleep or stall)")
+            if not self.resume_logged:  # one event per stall episode, not one per stalled tick
+                self.resume_logged = True
+                self.event("RESUME", f"no checks for {gap:.0f} s (sleep or stall)")
             self.frozen, self.last_sample = (None, now), None
-            self.streak.clear()
             self.arrivals.clear()
+            if gap > 60:  # a true sleep: debounce streaks can't be trusted; a moderate stall keeps them
+                self.streak.clear()
+        else:
+            self.resume_logged = False
         try:
             self.step()
             self.error = None
@@ -1240,7 +1273,7 @@ class App:
             self.error = traceback.format_exc().strip().splitlines()[-1]
             log("tick failed:\n" + traceback.format_exc())
             try:  # a tick that keeps failing checks nothing, so it counts as unprotected too
-                now = time.time()
+                now = time.monotonic()
                 self.unprotected_since = self.unprotected_since or now
                 if not self.offline_alerted and now - self.unprotected_since >= OFFLINE_ALERT_S:
                     self.offline_alerted = self.raise_alert([self.offline_fault(f"internal error: {self.error}")], now)
@@ -1301,7 +1334,7 @@ class App:
     def step(self):
         got = demo_readings() if DEMO else read_afterburner()
         readings, age, sample = (tuple(got) + (None,))[:3] if got else (None, 0, None)  # sample id is optional
-        now = time.time()
+        now = time.monotonic()
         reason = "Afterburner isn't running" if readings is None else coverage(readings, age)
         if readings is not None and reason is None:
             reason = self.frozen_reason(readings, now)
@@ -1353,7 +1386,7 @@ class App:
         kinds = {f["kind"] for f in faults}
         new = sample is None or sample != getattr(self, "last_sample", None)
         if new and sample is not None:  # arrival times of fresh Afterburner samples -> measured polling period
-            self.arrivals.append(time.time())
+            self.arrivals.append(time.monotonic())
         self.last_sample = sample
         for k in ("pin", "volt"):
             if k not in kinds:
@@ -1377,7 +1410,7 @@ class App:
         def run():
             closed, failed = kill_gpu_tasks()
             if gen == self.kill_gen:  # a stuck older run that finishes late must not overwrite a newer result
-                self.closed.update(closed)
+                self.closed = self.closed | set(closed)  # rebind, not update(): the UI thread may be iterating it
                 self.failed = set(failed)  # the latest run is the truth; also clears a stale "stuck" note
 
         self.kill_thread = threading.Thread(target=run, daemon=True)
@@ -1406,7 +1439,7 @@ class App:
             if v is not None:
                 a = st.setdefault(key, [0.0, 0, v, v])
                 a[0], a[1], a[2], a[3] = a[0] + v, a[1] + 1, min(a[2], v), max(a[3], v)
-        now = time.time()
+        now = time.monotonic()
         dt = min(now - self.last_collect, 5) if self.last_collect else 1.0
         self.last_collect = now
         if self.day_stats["date"] != datetime.date.today():  # daily summary: written when the date changes
@@ -1469,10 +1502,18 @@ class App:
     def toggle_table(self):
         self.show_table = not self.show_table
         self.table.pack() if self.show_table else self.table.pack_forget()
+        self.style_data_btn()
+
+    def style_data_btn(self):
+        """Light the DATA button while the table is open."""
+        r = (self.data_btn or {}).get("rect")
+        if r:
+            self.c.itemconfig(r, fill=BTN_ON if self.show_table else PANEL,
+                              outline=SUB if self.show_table else LINE)
 
     def poll_psu_usb(self):
         """Once a minute, off the UI thread: the PSU's runtime counters over USB and MSI Center's kWh record."""
-        now = time.time()
+        now = time.monotonic()
         if now - self.last_usb < PSU_POLL_S or (self.usb_thread and self.usb_thread.is_alive()):
             return
         self.last_usb = now
@@ -1483,7 +1524,7 @@ class App:
             except Exception as e:
                 log(f"PSU USB read failed: {e}")
                 rt = None
-            self.runtime = (*rt, time.time()) if rt else None  # never keep counting on a failed read
+            self.runtime = (*rt, time.monotonic()) if rt else None  # never keep counting on a failed read
             self.usb_ok = rt is not None
             self.record = read_msi_record() or self.record
 
@@ -1577,7 +1618,7 @@ class App:
         gpu_sig = tuple((k, self.gpus[k]["name"]) for k in sorted(self.gpus)) if readings else ()
         sig = (readings is None, gpu_sig, tuple((k, len(v)) for k, v in sorted(self.pins.items())),
                tuple(sorted(self.cable_map.items())),
-               time.time() < self.confirm_until, datetime.date.today(), round(SCALE, 3), self.view, self.night)
+               time.monotonic() < self.confirm_until, datetime.date.today(), round(SCALE, 3), self.view, self.night)
         if sig != self.sig:
             self.build(readings is not None)
             self.sig = sig
@@ -1586,16 +1627,17 @@ class App:
     def build(self, live):
         c = self.c
         c.delete("all")
+        HOT.clear()  # a rebuild destroys the buttons the set remembers
         self.items, self.cache, self.fan_specs, self.flow_specs, self.flow_shown = {}, {}, [], [], set()  # new dots start hidden
         c.create_rectangle(0, 0, W - 1, self.ph() - 1, fill=PANEL, outline=LINE)
         # header
         # the logo (same drawing as substashen.ico, see launcher\make_icon.py): bus, two breakers, cyan loads
         u, gy = 1.4, HEAD_H / 2 - 8 * 1.4  # 16-unit design grid at 22 layout units, centred; content spans grid x 3-13
         G = lambda x, y: (14 + (x - 3) * u, gy + y * u)
-        c.create_rectangle(*G(3, 2.6), *G(4.9, 13.4), fill="#c4ccd4", outline="")
+        c.create_rectangle(*G(3, 2.6), *G(4.9, 13.4), fill=LOGO_EDGE, outline="")
         for y in (5.6, 10.4):
             c.create_rectangle(*G(4.9, y - 0.55), *G(11.6, y + 0.55), fill=S_BUS, outline="")
-            c.create_rectangle(*G(6.4, y - 1.5), *G(9.4, y + 1.5), fill=BG, outline="#c4ccd4", width=1.2 * SCALE)
+            c.create_rectangle(*G(6.4, y - 1.5), *G(9.4, y + 1.5), fill=BG, outline=LOGO_EDGE, width=1.2 * SCALE)
             c.create_rectangle(*G(11.6, y - 1.35), *G(13, y + 1.35), fill=S_ID, outline="")
         self.tip(c.create_text(36, HEAD_H / 2, text=APP.upper(), fill=TXT, font=F(14, "mono_b"), anchor="w"),
                  "Keys: T test  D data  M minimize  C size (full/standard)  N night  O see-through.  Double-click header: size.")
@@ -1615,7 +1657,8 @@ class App:
         self.tip(self.items["hbar"], "Highest pin now, on a 0-10 A scale. Amber zone 6-8 A, tick = 8 A limit.")
         self.hbar_x = (hx0, hx1, hy)
         x = W - 14
-        if time.time() < self.confirm_until:  # in-panel confirmation instead of a system dialog
+        self.data_btn = {}
+        if time.monotonic() < self.confirm_until:  # in-panel confirmation instead of a system dialog
             x = button(c, x, HEAD_H / 2, "KEEP RUNNING", self.cancel_quit, fg=TXT)
             x = button(c, x - 8, HEAD_H / 2, "CLOSE", self.quit, fg=BG, fill=BAD, edge=BAD)
             c.create_text(x - 12, HEAD_H / 2, text="STOP PROTECTION AND CLOSE?", fill=WARN, font=F(11, "cond_b"), anchor="e")
@@ -1625,11 +1668,11 @@ class App:
                        hover=lambda i: self.tip(i, "Close Substashen (asks first). Protection stops while it's closed."))
             x = button(c, x - 6, HEAD_H / 2, "\u2013", self.minimize,
                        hover=lambda i: self.tip(i, "Minimize to the taskbar. Protection keeps running."))
-            x = button(c, x - 6, HEAD_H / 2, "DATA", self.toggle_table,
+            x = button(c, x - 6, HEAD_H / 2, "DATA", self.toggle_table, store=self.data_btn,
                        hover=lambda i: self.tip(i, "Show or hide every raw reading as a table."))
-            x = button(c, x - 6, HEAD_H / 2, "TEST", self.test_alert,
+            x = button(c, x - 6, HEAD_H / 2, "TEST", self.test_alert, fg=DIM,  # a utility, not a state control: quieter
                        hover=lambda i: self.tip(i, "Ring the alarm and show the alert screen. Nothing is closed."))
-            x = button(c, x - 6, HEAD_H / 2, "RELAUNCH", self.relaunch,
+            x = button(c, x - 6, HEAD_H / 2, "RELAUNCH", self.relaunch, fg=DIM,
                        hover=lambda i: self.tip(i, "Close and reopen Substashen (e.g. after an update). "
                                                    "Protection pauses for a few seconds.")) - 18
         sq = x - font(12, "mono_b").measure("NOT PROTECTED") / SCALE - 18  # room for the longest state
@@ -1670,6 +1713,7 @@ class App:
             self.build_diagram()
             if self.view == "full":
                 self.build_lower()
+        self.style_data_btn()  # a rebuild must re-light DATA while the table is open
         hh = self.ph()
         for d in (4, 8, 12):  # resize grip
             c.create_line(W - 3 - d, hh - 3, W - 3, hh - 3 - d, fill=SUB)
@@ -1717,7 +1761,7 @@ class App:
         sx = lambda v: rx0 + (min(max(v, 11.3), 12.9) - 11.3) / 1.6 * (rx1 - rx0)
         self.rail_y = ry
         rail = c.create_rectangle(rx0, ry - 3, rx1, ry + 3, fill=GRID, outline="")
-        c.create_rectangle(sx(V_MIN), ry - 3, sx(V_MAX), ry + 3, fill="#2a3036", outline="")
+        c.create_rectangle(sx(V_MIN), ry - 3, sx(V_MAX), ry + 3, fill=SAFE_BAND, outline="")
         for v in (V_MIN, V_MAX):
             c.create_line(sx(v), ry - 7, sx(v), ry + 7, fill=LIMIT_MARK, width=1.5 * SCALE)
             c.create_text(sx(v), ry + 15, text=f"{v:.1f}", fill=LIMIT_MARK, font=F(11))
@@ -1774,7 +1818,7 @@ class App:
         self.spread_y[n] = sy
         c.create_text(296, sy, text="SPREAD", fill=S_LBL, font=F(11, "cond"), anchor="w")
         c.create_rectangle(348, sy - 1.5, 486, sy + 1.5, fill=GRID, outline="")
-        self.put(f"spr{n}", c.create_rectangle(348, sy - 4, 348, sy + 4, fill="#5b636b", outline=""))
+        self.put(f"spr{n}", c.create_rectangle(348, sy - 4, 348, sy + 4, fill=IDLE_BAND, outline=""))
         self.put(f"sprm{n}", c.create_line(348, sy - 7, 348, sy + 7, fill=TXT, width=1.5 * SCALE))
         self.text(f"sprv{n}", 550, sy, "", S_VAL, 12, "mono_m", "e")
         self.tip([self.items[f"spr{n}"], self.items[f"sprv{n}"]],
@@ -1823,7 +1867,7 @@ class App:
         for k, (lab, tip) in enumerate((("CORE CLK", f"GPU{g}: live core clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
                                         ("MEM CLK", f"GPU{g}: live memory clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
                                         ("VOLTAGE", f"GPU{g}: live core voltage in millivolts. From MSI Afterburner when it publishes one; otherwise read straight from the card via NVAPI."))):
-            cx, cy = 664 + k * 158, yf + 58
+            cx, cy = 664 + k * 176, yf + 58
             self.tip(c.create_text(cx, cy, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"), tip)
             self.text(f"g{g}_clk{k}", cx + font(11, "cond").measure(lab) / SCALE + 8, cy, "", S_VAL, 12, "mono")
         # what Afterburner has applied: one quiet line under the drawing and the readouts. Placed by place_oc().
@@ -2000,12 +2044,12 @@ class App:
                 lo, hi, avg, sy = min(amps), max(amps), sum(amps) / len(amps), self.spread_y[n]
                 spread = hi - lo
                 loaded = sum(amps) >= IMB_MIN_TOTAL_A
-                col = WARN if loaded and spread >= IMB_SPREAD_A else "#5b636b"
+                col = WARN if loaded and spread >= IMB_SPREAD_A else IDLE_BAND
                 x = lambda a: 348 + 138 * min(a, 10) / 10
                 self.move(f"spr{n}", (x(lo), sy - 4, max(x(hi), x(lo) + 2), sy + 4))
                 self.set(f"spr{n}", fill=col)
                 self.move(f"sprm{n}", (x(avg), sy - 7, x(avg), sy + 7))
-                self.set(f"sprv{n}", text=f"{spread:.2f}", fill=V if col == "#5b636b" else WARN)
+                self.set(f"sprv{n}", text=f"{spread:.2f}", fill=V if col == IDLE_BAND else WARN)
             self.c.update_idletasks()
             g = self.cable_map.get(n)
             gpu = self.gpus.get(g)
@@ -2013,7 +2057,7 @@ class App:
                 self.update_gpu(g, gpu["v"])
                 self.c.update_idletasks()
         if any(a >= FLOW_STRAND_MIN_A for a in self.flow_amps.values()) and not getattr(self, "anim_job", None):
-            self.anim_t = time.time()
+            self.anim_t = time.monotonic()
             self.animate()
         if self.view != "full":  # trend and energy rows aren't drawn
             return
@@ -2046,9 +2090,9 @@ class App:
         # energy: PSU runtime counters (USB) + MSI Center's kWh record; nothing logged by Substashen
         if self.runtime:
             on, total, at = self.runtime
-            on += time.time() - at  # count on between the once-a-minute reads
+            on += time.monotonic() - at  # count on between the once-a-minute reads
             self.set("en0", text=f"{int(on // 3600)}h {int(on % 3600 // 60):02d}m", fill=S_VAL)
-            self.set("en1", text=f"{(total + time.time() - at) / 3600:,.0f} h", fill=S_VAL)
+            self.set("en1", text=f"{(total + time.monotonic() - at) / 3600:,.0f} h", fill=S_VAL)
         else:
             self.set("en0", text="reading..." if self.usb_ok is None else "no USB reply", fill=SUB)
             self.set("en1", text="-", fill=SUB)
@@ -2075,7 +2119,7 @@ class App:
             # aliasing ceiling where half the blade gap per frame would make them appear to turn backwards
             self.fan_speed[(g, i)] = 0.0 if r <= 0 else min(FAN_MAX_DPS, max(FAN_MIN_DPS, r * FAN_MAX_DPS / FAN_FULL_RPM))
         if any(self.fan_speed.values()) and not getattr(self, "anim_job", None):
-            self.anim_t = time.time()
+            self.anim_t = time.monotonic()
             self.animate()
         temp, power = v.get("GPU Temperature"), v.get("GPU Power")
         V = getattr(self, "vcol", S_VAL)
@@ -2124,6 +2168,7 @@ class App:
     def fill_table(self, readings):
         t = self.table
         t.delete("1.0", "end")
+        t.insert("end", "KEYS  T test · D data · M minimize · C size · N night · O see-through\n\n", "h")
         t.insert("end", "RECENT EVENTS (full history in incidents.log)\n", "h")
         for line in self.recent or ["none yet"]:
             t.insert("end", line + "\n", "bad" if "ALARM" in line else "")
@@ -2149,7 +2194,7 @@ class App:
 
     def animate(self):
         """Turns the fan blades between full redraws; idles while the fans are stopped."""
-        now = time.time()
+        now = time.monotonic()
         dt, self.anim_t = min(now - self.anim_t, 0.2), now
         moving = False
         if self.visible():
@@ -2208,7 +2253,7 @@ class App:
     def test_alert(self):
         """Rings the real alarm and covers every screen, without closing anything, so the user knows it works."""
         self.raise_alert([{"kind": "test", "title": "Alarm test", "where": "no fault, this is a test", "show": "TEST",
-                           "val": 0, "unit": "", "limit": "sound, flash and screen cover"}], time.time(), force=True)
+                           "val": 0, "unit": "", "limit": "sound, flash and screen cover"}], time.monotonic(), force=True)
 
     def raise_alert(self, faults, now, force=False):
         sev = max(SEVERITY[f["kind"]] for f in faults)
@@ -2387,14 +2432,14 @@ class App:
         for c, item in self.popup_items:
             try:
                 c.itemconfig(item, text=self.closed_text(), fill=BAD if self.failed else TXT)
-            except tk.TclError:
+            except (tk.TclError, RuntimeError):  # RuntimeError: the kill thread may rebind closed mid-sort
                 pass
         self.flash_job = self.root.after(450, self.flash)
 
     def ack(self):
         self.event("ACK", "alert acknowledged" + (f"; closed {', '.join(sorted(self.closed))}" if self.closed else ""))
         alarm_stop()
-        self.snooze_until, self.snooze_sev = time.time() + SNOOZE_S, self.popup_sev
+        self.snooze_until, self.snooze_sev = time.monotonic() + SNOOZE_S, self.popup_sev
         self.close_covers()
         self.popup_sev, self.popup_items, self.flash_items = 0, [], []
         self.closed, self.failed = set(), set()
