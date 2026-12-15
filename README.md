@@ -1,6 +1,6 @@
 # Substashen
 
-Substashen is a Windows dashboard for the 12V-2x6 pin currents reported by an MSI power supply. It reads two six-pin cables through MSI Afterburner, tracks GPU and PSU telemetry, and sounds an alarm when it detects a fault.
+Substashen is a Windows dashboard for **NVIDIA GPUs with a 16-pin 12VHPWR or 12V-2x6 power connector**, paired with an **MSI MPG Ai1300TS PCIE5 or MPG Ai1600TS PCIE5** power supply. It reads per-pin current through MSI Afterburner, tracks GPU and PSU telemetry, and sounds an alarm when it detects a fault.
 
 ![Full dashboard with the power path, pin currents, GPU readings, trends and energy](docs/screenshots/panel-full.png)
 
@@ -36,9 +36,12 @@ The screenshots use simulated readings. This monitor depends on Afterburner and 
 ## Requirements
 
 - Windows 11 and Python 3.12 or later. The app uses the Python standard library.
-- MSI Afterburner with GPU monitoring and the MSI PSU plugin enabled under **Settings > Monitoring**.
-- An MSI PSU exposing per-pin 12V-2x6 data. Developed with an MPG Ai1300TS PCIE5.
+- MSI Afterburner **4.6.7 Beta 2 or later**, with GPU monitoring and the MSI PSU plugin enabled under **Settings > Monitoring**. [MSI setup guide](https://ph.msi.com/blog/msi-gpu-safeguard-msi-afterburner-protect-your-gpu-by-reducing-power-during-abnormal-current)
+- **MSI MPG Ai1300TS PCIE5 or MPG Ai1600TS PCIE5**. Both models expose per-pin current monitoring through GPU Safeguard+. [MSI GPU Safeguard+ documentation](https://www.msi.com/blog/what-is-msi-gpu-safeguard)
+- **NVIDIA GPU with 12VHPWR or 12V-2x6**. The app reads pin currents from the PSU, so monitoring is designed around the connector and available telemetry across GPU generations. [MSI connector guide](https://www.msi.com/support/technical_details/PSU_SPEC_12VHPWR_12V2X6)
 - NVIDIA driver with `nvidia-smi` available. MSI Center is optional for energy history.
+
+Developed on an MPG Ai1300TS PCIE5 with two RTX 5080s. This release expects both six-pin sensor groups to report before it shows **Protected**. Check the Link row if your build uses one cable or leaves a PSU port unused. GPU-specific readouts, including memory temperature, depend on the card and driver.
 
 ## Install
 
