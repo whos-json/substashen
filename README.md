@@ -1,192 +1,88 @@
-<p align="center">
-  <img src="docs/icon.png" width="72" alt="Substashen icon">
-</p>
+# Substashen
 
-<h1 align="center">Substashen</h1>
+Substashen is a Windows dashboard for the 12V-2x6 pin currents reported by an MSI power supply. It reads two six-pin cables through MSI Afterburner, tracks GPU and PSU telemetry, and sounds an alarm when it detects a fault.
 
-<p align="center">
-  <b>Per-pin 12V-2x6 protection for NVIDIA GPUs on Windows.</b><br>
-  An always-on-top, substation-style control panel that watches every pin of your GPU power cables
-  and shuts GPU load down before a connector can overheat.
-</p>
+![Full dashboard with the power path, pin currents, GPU readings, trends and energy](docs/screenshots/panel-full.png)
 
-<p align="center">
-  <img src="docs/screenshots/panel-full.png" alt="Substashen panel: one-line +12V diagram with per-pin currents, GPU readouts, trends and energy">
-</p>
-
----
-
-## Why
-
-12VHPWR / 12V-2x6 connectors fail when current stops sharing evenly across their six 12 V pins. One pin
-ends up carrying far more than its share, its contact heats, and the connector melts. Normal tools show
-board power, which can look perfectly fine while a single pin is overloaded.
-
-Substashen reads **all 12 pin currents** (two cables × six pins) reported by an MSI PCIe 5 power supply.
-It warns early, and when a pin goes over its limit it closes the programs using the GPUs and covers
-every monitor with an alarm until you acknowledge it.
-
-## What it does
+## Protection rules
 
 | Condition | Response |
-|---|---|
-| Any pin **over 8 A** in 2 consecutive samples, or once **over 10 A** | Closes every program using the NVIDIA GPUs, repeats every 3 s while the fault lasts, sounds a warning and covers every monitor |
-| The PSU's own **Safeguard+** alarm on a cable | Same as above, immediately |
-| PSU **+12 V** outside **11.6–12.6 V** for 3 fresh samples | Warning sound and full-screen alert; nothing is closed |
-| One cable's pins **≥ 4 A apart**, with the cable at **≥ 15 A**, for 5 s | Amber **WARNING** and an entry in the incident log (early sign of a bad connection) |
-| A pin carrying **≥ 7 A for minutes** | Amber **WARNING** and an entry in the incident log |
-| A card **> 20 W over your power cap** for 30 s | Amber **WARNING** (the cap may have been reset by a driver update) |
-| Afterburner's **applied power limit above your cap** for a minute | Amber **WARNING**: re-apply your Afterburner profile |
-| Sensor data missing, stale or frozen | **NOT PROTECTED** shown with the fix; full-screen alert after 30 s |
+| --- | --- |
+| The same pin exceeds 8 A in two consecutive fresh samples, or one reading is above 10 A and below 30 A | Sounds an alarm, covers every monitor, and attempts to close verified NVIDIA GPU processes. Retries while the fault persists and the data stays fresh. |
+| A fresh PSU Safeguard+ alarm | Triggers the same response immediately. |
+| PSU +12 V is outside 11.6-12.6 V for three fresh samples | Sounds an alarm and covers every monitor. |
+| A cable's pins differ by at least 4 A at 15 A or more total for five seconds | Shows a warning and logs the event. |
+| A pin's running RMS current reaches 7 A, a GPU exceeds its configured cap by more than 20 W for 30 seconds, or Afterburner's applied power limit stays above the allowed margin for a minute | Shows a warning and logs the event. |
+| Required sensor data is missing, stale, or appears frozen | Shows **Not protected**. An offline alarm can appear after 30 seconds, subject to the two-minute startup grace period. |
 
-The warning rules only warn. Only the 8 A rule and the PSU alarm close programs.
+**Protected** requires live data from all 12 distinct pin sensors and a valid PSU +12 V reading. Stale or frozen data cannot authorize process closure. Substashen verifies each process executable before attempting to close it. If Windows denies access or the executable cannot be verified, the alert reports the failure.
 
-<p align="center">
-  <img src="docs/screenshots/alert-master-warning.png" width="900" alt="Full-screen master warning: 8.40 A on cable 1 pin 4, programs closed">
-</p>
+![Demo overcurrent alert showing 8.40 A on cable 1, pin 4](docs/screenshots/alert-master-warning.png)
 
-## The panel
+The screenshots use simulated readings. This monitor depends on Afterburner and the PSU plugin and is supplementary to the PSU's hardware protection.
 
-- **HIGHEST PIN**: the highest of the 12 currents, how close it is to the 8 A limit, and an inline gauge (caution zone 6–8 A, tick at the limit) you can read from across the room.
-- **Balance strip under each cable**: a band from the cable's lowest to its highest pin. Narrow means the pins share evenly; wide means one pin is doing more than its share. It turns amber at the same point the uneven-current warning fires.
-- **PSU box**: output, efficiency, temperature and fan, each with today's average and maximum (minimum for efficiency).
-- **Power path diagram**: PSU → +12 V bus (a gauge with the safe 11.6–12.6 V band) → cable 1 and cable 2 → six pins each → the card they feed.
-  Each pin has its live value, a bar against the 8 A limit and a notch marking today's peak, so a short
-  spike stays visible after it has passed. The cable-to-card match is worked out
-  automatically from watts.
-  While a cable carries real load, faint dithered dots travel the whole trail: in from the +12 V bus, one strand along each pin
-  conductor at that pin's own rate, and out to the card — uneven sharing shows as uneven motion. The dots are small and
-  dim on purpose, so they never mask the bar readings they ride over.
-- **Line drawings of each card** with fans that turn at their real speed, plus GPU and GDDR7 memory temperature, load,
-  power, live core clock, memory clock and voltage, fans and VRAM in use; ↑ marks today's highest temperature, memory temperature and power. (RTX 50 cards no longer report a hotspot temperature.)
-- **Afterburner settings under each card**: the power limit, core and memory clock offsets and temperature limit Afterburner has applied, read-only from its control memory. *n/a* means the card doesn't expose that setting.
-- **LINK row**: shows *ALL SENSORS OK*, or exactly which data source is missing and a button to fix it.
-- **Last 90 seconds**: the highest pin and each GPU's power over 90 s, auto-scaled.
-- **Energy**: PSU uptime and lifetime hours read from the PSU over USB, plus kWh from MSI Center's record.
-- **Hover anything** for a plain-English explanation.
+## Dashboard
 
-**Standard view** (without the trends and energy row):
+- **Standard** shows the highest pin, per-pin current and peak markers, cable balance, PSU readings, GPU telemetry, and applied Afterburner settings.
+- **Full** adds 90-second trends and energy history. PSU uptime comes from USB. Energy history comes from MSI Center when available.
+- **Link** shows sensor availability. Hover a reading or control for details. Night mode dims the panel, with warning and fault colours kept at full strength.
 
-![Standard view](docs/screenshots/panel-standard.png)
+![Standard dashboard](docs/screenshots/panel-standard.png)
 
-| Hover help | Night dimming |
-|---|---|
-| ![Hover help](docs/screenshots/hover-help.png) | ![Night mode](docs/screenshots/night-mode.png) |
-
-Colour carries meaning only: labels, wiring and normal bars are grey, green means healthy, **amber** means caution or not protected, and **red**
-means over a limit. Readings that have gone stale are dimmed instead of keeping their live colours. The design
-follows high-performance HMI practice: calm when healthy, loud when not.
+| Hover help | Night mode |
+| --- | --- |
+| ![Help for the highest-pin reading](docs/screenshots/hover-help.png) | ![Night mode dashboard](docs/screenshots/night-mode.png) |
 
 ## Requirements
 
-- Windows 11 (tested; Windows 10 should work)
-- Python 3.12+ (tested on 3.14), standard library only (Pillow is needed only to rebuild the icon)
-- **MSI Afterburner**, running with GPU monitoring and the **MSI PSU** monitoring plugin enabled
-  (*Settings → Monitoring*)
-- An **MSI PSU with per-pin 12V-2x6 monitoring**. Developed on the **MPG Ai1300TS PCIE5**; other models
-  that expose the same sensors through Afterburner should work.
-- NVIDIA GPU(s) with `nvidia-smi` (installed with the driver)
-- Optional: MSI Center, for the kWh history
-
-No administrator rights are needed.
+- Windows 11 and Python 3.12 or later. The app uses the Python standard library.
+- MSI Afterburner with GPU monitoring and the MSI PSU plugin enabled under **Settings > Monitoring**.
+- An MSI PSU exposing per-pin 12V-2x6 data. Developed with an MPG Ai1300TS PCIE5.
+- NVIDIA driver with `nvidia-smi` available. MSI Center is optional for energy history.
 
 ## Install
 
-1. Put this folder somewhere permanent.
-2. Build the small launcher, which gives Windows a proper app name and icon:
-   ```bat
-   launcher\build.bat
-   ```
-   It uses the C# compiler that ships with Windows.
-3. Double-click **`Install Substashen Autostart.bat`** in File Explorer.
-   Substashen appears in *Settings → Apps → Startup* with an on/off toggle, and starts straight away.
-   (The helper scripts it runs live in `launcher\`.)
+Run directly from a permanent folder:
 
-To remove it, run **`Remove Substashen Autostart.bat`**.
-
-To run it by hand:
 ```bat
 pythonw substashen.pyw
 ```
 
-## Using it
+For Windows startup, run `launcher\build.bat`, then double-click **Install Substashen Autostart.bat** in File Explorer. Manage it under **Settings > Apps > Startup**, or run **Remove Substashen Autostart.bat** to remove the startup entry.
 
-| Key / action | Does |
-|---|---|
-| **TEST** button / `T` | Rings the alarm and shows the alert screen; nothing is closed |
-| **RELAUNCH** button | Closes and reopens Substashen (e.g. after updating it); protection pauses for a few seconds |
-| `C` or double-click the header | Switches between the **Full** and **Standard** view |
-| `D` / **DATA** | Every raw reading, plus the latest events |
-| `M` / **–** | Minimize to the taskbar (protection keeps running) |
-| `N` | Night dimming on/off |
-| `O` | Slightly see-through when the mouse isn't over it |
-| Drag | Move it; the corner grip resizes. Position and size are remembered. |
+## Controls
 
-Keys work after you click the panel once.
+| Control | Action |
+| --- | --- |
+| `C` or double-click the header | Switch between Full and Standard. |
+| `D` / **Data** | Show raw readings and recent events. |
+| `M` / **Minimize** | Minimize. Monitoring continues. |
+| `N` | Toggle night mode. |
+| `O` | Toggle reduced opacity when the pointer leaves. |
+| `T` / **Test** | Play the alarm and preview the alert. No processes are closed. |
+| **Relaunch** | Restart the app. Monitoring pauses during the restart. |
+| Drag the header or resize grip | Move or resize the panel. The app saves its position and zoom. |
 
-### Settings (`settings.json`)
+Click the panel before using shortcuts.
 
-| Key | Default | Meaning |
-|---|---|---|
-| `power_cap_w` | `270` | Your GPU power limit. Warns if a card draws 20 W more for 30 s, or if Afterburner's applied limit is above it for a minute (e.g. your profile wasn't re-applied after a reboot) |
-| `gpu_models` | — | Names shown above each card, e.g. `{"MSI": "MSI RTX 5080 VENTUS 3X OC"}` |
-| `view`, `zoom`, `pos` | — | Saved automatically |
+## Settings and logs
 
-### Files it writes
+- `settings.json` stores view, zoom, position, model labels (`gpu_models`), and the per-GPU advisory cap (`power_cap_w`, default 270 W).
+- `incidents.log` records alerts, acknowledgements, warnings and daily summaries. `day.json` keeps daily peaks and counts across restarts.
+- `substashen.log` records diagnostics.
 
-- **`incidents.log`**: every alarm, warning, acknowledgement, start/stop and wake from sleep, with all 12 pin
-  values at that moment, plus a daily summary (peak pins, time ≥ 6 A, widest spread).
-- **`day.json`**: today's peaks and counts, saved every 5 minutes and on exit, so a relaunch, shutdown or
-  crash keeps them; a day that ended while the app was closed gets its daily summary at the next start.
-- **`substashen.log`**: internal errors only.
+## Data sources and tests
 
-## How it gets the data
-
-```
-MSI PSU ──USB──► MSI Afterburner (PSU plugin) ──shared memory──► Substashen ◄── nvidia-smi (closing programs)
-   │                                                                ▲
-   └──USB, read-only, once a minute: uptime counters ───────────────┘
-MSI Center profile file ── kWh history ─────────────────────────────┘
-```
-
-- **Live sensors** come from Afterburner's `MAHMSharedMemory`, read in place once a second.
-  The sensor layout is cached and re-checked on every read.
-- **PSU uptime and lifetime** are read straight from the PSU over USB HID, using only the two read commands
-  `51 D0` / `51 D1`. The code refuses to build any other frame, so settings can never be written to the PSU.
-  See [`PSU_PROTOCOL.md`](PSU_PROTOCOL.md) for the decoded protocol.
-- **Afterburner settings** (power limit, clock offsets, temperature limit) come from Afterburner's
-  `MACMSharedMemory`, mapped read-only every 5 s, so Substashen can never change them.
-- **Memory temperature and core voltage** come from the NVIDIA driver's own queries (NVAPI, read-only) every 5 s,
-  matched to each card by its PCI bus; if an Afterburner build publishes a voltage sensor, that label wins instead.
-- **Lightweight**: effectively 0% CPU at idle and about 15 MB of working set once the one-shot start-up
-  lean pass has run (GC freeze plus paging out unused pages; peak ~36 MB in the first seconds), and
-  no GPU memory (it draws on the CPU). Drawing is retained: only changed values are updated, each screen
-  region is repainted on its own, animation runs only while something moves, and drawing pauses while minimized.
-
-## Testing
+Substashen reads live sensors from Afterburner shared memory. Applied settings and optional NVIDIA temperature and voltage queries run on a background thread. PSU uptime is read over USB with the two read-only commands documented in [PSU_PROTOCOL.md](PSU_PROTOCOL.md). The dashboard draws on the CPU and pauses animation when minimized or when nothing is moving.
 
 ```bat
-python substashen.pyw --selftest     :: rules, debounce, warning rules, readers (Afterburner memory, MSI record,
-                                     :: nvidia-smi output), sensor-name mapping, day.json, alarm files
-python substashen.pyw --demo         :: fake data, safe to click around
-python substashen.pyw --demo-fault   :: fake 8.4 A pin: shows the alert (demo never closes programs)
+python substashen.pyw --selftest
+python substashen.pyw --demo
+python substashen.pyw --demo-fault
 ```
 
-## Limits and safety
-
-- This is a **software monitor**. It complements, and does not replace, a correctly seated cable and the
-  PSU's own protection. On the Ai1300TS, GPU Safeguard+ cuts power in hardware.
-- It can't close programs running as administrator or protected by kernel anti-cheat. The alert then
-  says **COULD NOT CLOSE** so you can act yourself.
-- It only protects while it's running and Afterburner is supplying data. The LINK row and the
-  *protection offline* alert tell you when that isn't the case.
-- Warning thresholds are starting points. Tune them against your own `incidents.log`.
+Both demo modes use simulated data and skip process closure.
 
 ## Credits
 
-- Fonts: [IBM Plex Mono and IBM Plex Sans Condensed](https://github.com/IBM/plex) (SIL Open Font License,
-  bundled in `fonts/`)
-- PSU protocol cross-checked against [MeltAlarm](https://github.com/DeniDoman/meltalarm),
-  [RTXLens](https://github.com/Codeh4ck/RTXLens) and [msi-psu-monitor](https://github.com/boboom66/msi-psu-monitor)
-
-Not affiliated with MSI, NVIDIA or Dell.
+[IBM Plex](https://github.com/IBM/plex) fonts are bundled under the SIL Open Font License. PSU protocol references include [MeltAlarm](https://github.com/DeniDoman/meltalarm), [RTXLens](https://github.com/Codeh4ck/RTXLens), and [msi-psu-monitor](https://github.com/boboom66/msi-psu-monitor).
