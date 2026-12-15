@@ -2,7 +2,7 @@
 
 Substashen is a Windows dashboard for **NVIDIA GPUs with a 16-pin 12VHPWR or 12V-2x6 power connector**, paired with an **MSI MPG Ai1300TS PCIE5 or MPG Ai1600TS PCIE5** power supply. It reads per-pin current through MSI Afterburner, tracks GPU and PSU telemetry, and sounds an alarm when it detects a fault.
 
-![Full dashboard with the power path, pin currents, GPU readings, trends and energy](docs/screenshots/panel-full.png)
+![Full dashboard with the power path, pin currents, GPU readings, trends and energy](docs/screenshots/dashboard-full.png)
 
 ## Protection rules
 
@@ -17,7 +17,7 @@ Substashen is a Windows dashboard for **NVIDIA GPUs with a 16-pin 12VHPWR or 12V
 
 **Protected** requires live data from all 12 distinct pin sensors and a valid PSU +12 V reading. Stale or frozen data cannot authorize process closure. Substashen verifies each process executable before attempting to close it. If Windows denies access or the executable cannot be verified, the alert reports the failure.
 
-![Demo overcurrent alert showing 8.40 A on cable 1, pin 4](docs/screenshots/alert-master-warning.png)
+![Demo overcurrent alert showing 8.40 A on cable 1, pin 4](docs/screenshots/alert-overcurrent-demo.png)
 
 The screenshots use simulated readings. This monitor depends on Afterburner and the PSU plugin and is supplementary to the PSU's hardware protection.
 
@@ -27,11 +27,11 @@ The screenshots use simulated readings. This monitor depends on Afterburner and 
 - **Full** adds 90-second trends and energy history. PSU uptime comes from USB. Energy history comes from MSI Center when available.
 - **Link** shows sensor availability. Hover a reading or control for details. Night mode dims the panel, with warning and fault colours kept at full strength.
 
-![Standard dashboard](docs/screenshots/panel-standard.png)
+![Standard dashboard](docs/screenshots/dashboard-standard.png)
 
 | Hover help | Night mode |
 | --- | --- |
-| ![Help for the highest-pin reading](docs/screenshots/hover-help.png) | ![Night mode dashboard](docs/screenshots/night-mode.png) |
+| ![Help for the highest-pin reading](docs/screenshots/dashboard-pin-tooltip.png) | ![Night mode dashboard](docs/screenshots/dashboard-night.png) |
 
 ## Requirements
 
