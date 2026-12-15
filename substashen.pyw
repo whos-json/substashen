@@ -792,6 +792,12 @@ BG, PANEL, LINE, GRID = "#111110", "#111110", "#353533", "#242423"
 HEADER, SURFACE, CONTROL = "#1d1d1c", "#171716", "#262624"
 TXT, TXT2, SUB, DIM = "#f3f1ed", "#dbd9d3", "#b3b1ab", "#93918b"
 OK, WARN, BAD = "#74d6a0", "#ffc46b", "#ff6f66"
+ALERT_STYLE = {
+    "pin": ("Pin fault", BAD),
+    "volt": ("Voltage fault", BAD),
+    "offline": ("Protection offline", WARN),
+    "test": ("Alarm test", TXT2),
+}
 LIMIT_MARK = SUB
 GOLD = "#72634d"
 SAFE_BAND, IDLE_BAND = "#3e3e3a", "#666660"
@@ -1088,9 +1094,10 @@ class App:
         self.warnings, self.adv_mem, self.last_collect, self.last_tick = {}, {}, None, time.monotonic()
         self.recent = collections.deque(maxlen=8)  # recent incidents, shown in the DATA view
         self.day_stats, self.day_saved = self.load_day(), time.monotonic()
-        self.table = tk.Text(r, bg=BG, fg=TXT2, font=(FONT["mono"], -round(11 * SCALE)), bd=0, width=120, height=34,
-                             highlightthickness=1, highlightbackground=LINE, padx=14, pady=10)
-        self.table.tag_config("h", foreground=SUB)
+        self.table = tk.Text(r, bg=SURFACE, fg=TXT2, font=(FONT["mono"], -round(11 * SCALE)), bd=0, width=120, height=34,
+                             highlightthickness=1, highlightbackground=LINE, padx=14, pady=10,
+                             selectbackground=BTN_ON, selectforeground=TXT, insertbackground=TXT)
+        self.table.tag_config("h", foreground=TXT, background=HEADER, spacing1=6, spacing3=4)
         self.table.tag_config("bad", foreground=BAD)
         self.show_table = False
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=90))
@@ -2350,24 +2357,32 @@ class App:
         self.popup = None
 
     def fallback_cover(self, faults):
-        """Plain widgets, one borderless full-screen window per monitor: runs when the drawn cover failed."""
+        """Show the alert with native widgets if the canvas cannot be drawn."""
         try:
             rects = monitors()
         except Exception:
             rects = [None]
+        kind = faults[0]["kind"]
+        accent = ALERT_STYLE[kind][1]
         out = []
         for rect in rects:
-            try:  # one bad monitor must not leave the others uncovered
+            try:
                 p = tk.Toplevel(self.root, bg=BG)
                 p.overrideredirect(True)
                 p.attributes("-topmost", True)
                 if rect:
-                    x, y, w, h, _s = rect
+                    x, y, w, h, _scale = rect
                     p.geometry(f"{w}x{h}+{x}+{y}")
                 p.protocol("WM_DELETE_WINDOW", self.ack)
-                tk.Label(p, text="\n".join(f"{f['title']}: {f['where']}  {fault_value(f)}" for f in faults), bg=BG,
-                         fg=TXT, font=("Consolas", 16), padx=40, pady=30).pack(expand=True)
-                tk.Button(p, text="ACKNOWLEDGE", command=self.ack, bg=BAD, fg=BG, font=("Consolas", 14)).pack(pady=20)
+                p.bind("<Return>", lambda e: self.ack())
+                tk.Label(p, text=APP, bg=HEADER, fg=TXT, font=F(18, "cond_b"), padx=24, pady=14,
+                         anchor="w").pack(fill="x")
+                tk.Button(p, text="Acknowledge", command=self.ack, bg=accent, fg=BG,
+                          activebackground=TXT, activeforeground=BG, font=F(16, "cond_b")).pack(side="bottom", pady=20)
+                message = "\n\n".join(f"{f['title']}\n{f['where']}  {fault_value(f)}" for f in faults)
+                tk.Label(p, text=message, bg=BG, fg=TXT, justify="left", font=F(20, "cond"),
+                         wraplength=max(200, (rect[2] if rect else 640) - 80), padx=24, pady=20).pack(expand=True)
+                p.deiconify()
                 out.append(p)
             except Exception:
                 log("fallback cover failed:\n" + traceback.format_exc())
@@ -2391,100 +2406,140 @@ class App:
             SCALE = keep
 
     def _cover(self, rect, faults):
-        """One borderless topmost window per monitor: flashing frame and band, the reading that tripped, what was done."""
         mx, my, pw, ph, k = rect
-        sw, sh = pw / k, ph / k  # layout in 100 % units
-        f = faults[0]
-        kind = f["kind"]
-        pin_fault = kind == "pin"
-        accent = WARN if kind == "offline" else BAD
-        p = tk.Toplevel(self.root)
+        sw, sh = pw / k, ph / k
+        fault = faults[0]
+        kind = fault["kind"]
+        label, accent = ALERT_STYLE[kind]
+        p = tk.Toplevel(self.root, bg=BG)
         p.overrideredirect(True)
         p.attributes("-topmost", True)
         p.geometry(f"{pw}x{ph}+{mx}+{my}")
-        p.protocol("WM_DELETE_WINDOW", self.ack)  # Alt+F4 acknowledges instead of leaving a hidden, looping alarm
+        p.protocol("WM_DELETE_WINDOW", self.ack)
         p.bind("<Return>", lambda e: self.ack())
-        c = tk.Canvas(p, bg="#000000", highlightthickness=0)
+
+        margin = min(64, max(18, sw * 0.05))
+        header_h, footer_h = 52, 72
+        header = tk.Canvas(p, bg=HEADER, height=round(header_h * k), highlightthickness=0)
+        header.pack(fill="x")
+        marker = header.create_rectangle(margin, 19, margin + 12, 33, fill=accent, outline="")
+        header.create_text(margin + 22, 26, text=label, fill=accent, font=F(16, "cond_b"), anchor="w")
+        header.create_text(sw - margin, 26, text=APP, fill=TXT2, font=F(14, "mono_b"), anchor="e")
+        header.create_line(0, header_h - 1, sw, header_h - 1, fill=LINE)
+        header.scale("all", 0, 0, k, k)
+        self.flash_items.append((header, marker, accent))
+
+        footer = tk.Canvas(p, bg=HEADER, height=round(footer_h * k), highlightthickness=0)
+        footer.pack(side="bottom", fill="x")
+        footer.create_line(0, 0, sw, 0, fill=LINE)
+        bx = sw - margin - 164
+        button_bg = footer.create_rectangle(bx, 15, sw - margin, 57, fill=accent, outline="")
+        button_text = footer.create_text(bx + 82, 36, text="Acknowledge", fill=BG, font=F(16, "cond_b"))
+        if bx - margin >= 110:
+            note = f"Enter to acknowledge. This alert pauses for {SNOOZE_S} s."
+            if kind == "pin":
+                note += " Process closure continues while the fault persists."
+            footer.create_text(margin, 36, text=note, fill=SUB,
+                               font=F(12, "cond"), anchor="w", width=(bx - margin - 10) * k)
+        for item in (button_bg, button_text):
+            footer.tag_bind(item, "<Button-1>", lambda e: self.ack())
+            footer.tag_bind(item, "<Enter>", lambda e: footer.itemconfig(button_bg, fill=TXT))
+            footer.tag_bind(item, "<Leave>", lambda e: footer.itemconfig(button_bg, fill=accent))
+        footer.scale("all", 0, 0, k, k)
+
+        c = tk.Canvas(p, bg=BG, highlightthickness=0)
         c.pack(fill="both", expand=True)
-        band = c.create_rectangle(0, 0, sw, 52, fill=accent, outline="")
-        frame = c.create_rectangle(4, 4, sw - 4, sh - 4, outline=accent, width=8 * k)
-        head = c.create_text(24, 26, text=f"{APP.upper()}  /  {'CAUTION' if kind == 'offline' else 'MASTER WARNING'}",
-                             fill="#000000", font=F(18, "mono_b"), anchor="w")
-        clock = c.create_text(sw - 24, 26, text=time.strftime("%H:%M:%S"), fill="#000000", font=F(18, "mono_b"), anchor="e")
-        self.flash_items.append((c, band, frame, head, clock, accent))
-        x = max(48, sw * 0.07)
-        # wide screens: the facts and the button on the left, every pin large on the right; else one column
-        two_col = pin_fault and bool(self.pins) and sw >= 1400
-        col_w = min(860, sw * 0.42) if two_col else min(980, sw - 2 * x)
-        y = top = max(120, (sh - 500) / 2) if two_col else max(110, sh * 0.12)  # two columns: centred
-        c.create_text(x, y, text=f["title"].upper(), fill=accent, font=F(30, "cond_b"), anchor="w")
-        y += 26
-        big = font(min(170, sw // 7, round(col_w / 4.2)), "mono_b")
-        c.create_text(x - 8, y, text=fault_value(f), fill=TXT, font=big, anchor="nw")
-        y += big.metrics("linespace") / k + 8
-        kv = [("Location", f["where"]), ("Limit", f["limit"])]
-        if pin_fault:
-            kv.append(("Action", self.closed_text()))
-        elif kind == "volt":
-            kv.append(("Action", "nothing closed; save your work and check the PSU"))
+        top = min(64, max(22, sh * 0.064))
+        has_chart = kind == "pin" and bool(self.pins)
+        side_by_side = has_chart and sw >= 1050
+        content_width = sw - 2 * margin
+        width = min(830, content_width * 0.45 if side_by_side else content_width)
+        x, y = margin, top
+
+        def line(text, size, colour, face="cond", gap=12):
+            nonlocal y
+            item = c.create_text(x, y, text=text, fill=colour, font=F(size, face), anchor="nw", width=width * k)
+            bounds = c.bbox(item)
+            y += (bounds[3] - bounds[1]) / k + gap
+            return item
+
+        line(fault["title"], 30, TXT, "cond_b")
+        if kind in ("pin", "volt"):
+            reading = fault_value(fault)
+            size = min(104, max(22, int(width / (len(reading) * 0.66))))
+            line(reading, size, accent, "mono_b", 20)
+            line(f"{fault['where']}  /  Limit {fault['limit']}", 18, TXT2, "cond_b", 18)
         elif kind == "offline":
-            kv.append(("Action", "check MSI Afterburner is running with the PSU plugin, and the PSU USB cable"))
+            line(fault["where"], 20, WARN, "cond_b")
+            line("Check that MSI Afterburner and the MSI PSU plugin are running. Check the PSU USB connection.", 17, TXT2)
         else:
-            kv.append(("Action", "none, this is a test. Nothing was closed."))
-        kv += [("Also", f"{g['title']}: {g['where']}  {fault_value(g)}") for g in faults[1:4]]
-        for lab, val in kv:
-            c.create_text(x, y, text=lab.upper(), fill=DIM, font=F(16, "cond_b"), anchor="nw")
-            t = c.create_text(x + 130, y, text=val, fill=TXT if lab != "Action" or not self.failed else BAD,
-                              font=F(18), anchor="nw", width=(col_w - 130) * k)
-            if lab == "Action" and pin_fault:
-                self.popup_items.append((c, t))
-            y += (c.bbox(t)[3] - c.bbox(t)[1]) / k + 12
-        if pin_fault:
-            c.create_text(x, y + 8, text="Check the 12V-2x6 cable is fully seated at both ends and look for melted or "
-                          "discoloured pins before running anything heavy.", fill=SUB, font=F(18, "cond"), anchor="nw",
-                          width=col_w * k)
-            y += 70
-            if self.pins:
-                alarms = {re.search(r"_(\d)", kk).group(1): vv for kk, vv in self.psu.items() if kk.endswith("Alarm")}
-                if two_col:
-                    rx0, rx1 = x + col_w + sw * 0.05, sw - x
-                    c.create_text(rx0, top, text="ALL 12 PINS NOW", fill=SUB, font=F(18, "cond_b"), anchor="w")
-                    draw_pins(c, rx0, rx1, top + 70, top + min(520, sh * 0.48), self.pins, 18, self.psu.get("+12V"), alarms)
-                else:
-                    draw_pins(c, x, x + col_w, y + 20, y + 240, self.pins, 14, self.psu.get("+12V"), alarms)
-                    y += 320
-        elif kind == "volt":
-            draw_rail(c, x, x + col_w, y + 20, f["val"], 8)
-            y += 70
-        y += 10
-        b = c.create_rectangle(x, y, x + 320, y + 64, fill=accent, outline="")
-        bt = c.create_text(x + 160, y + 32, text="ACKNOWLEDGE  \u23ce", fill="#000000", font=F(20, "mono_b"))
-        c.create_text(x + 344, y + 32, text=f"Alerts pause {SNOOZE_S} s after this. A worse fault still alerts, and a pin "
-                      "fault keeps closing GPU programs.", fill=SUB, font=F(16, "cond"), anchor="w", width=(col_w - 344) * k)
-        for item in (b, bt):
-            c.tag_bind(item, "<Button-1>", lambda e: self.ack())
-            c.tag_bind(item, "<Enter>", lambda e: (c.itemconfig(b, fill=TXT), c.config(cursor="hand2")))
-            c.tag_bind(item, "<Leave>", lambda e: (c.itemconfig(b, fill=accent), c.config(cursor="")))
+            line("This test plays the alarm and shows the alert. No programs were closed.", 17, TXT2)
+
+        if kind == "volt":
+            draw_rail(c, x, x + width, y + 10, fault["val"], 8)
+            y += 36
+            line("Save your work and check the PSU. No programs were closed.", 17, TXT2)
+        if kind == "pin":
+            line("Check the cable at both ends for a loose connection or damaged pins before resuming GPU work.",
+                 17, TXT2)
+        for other in faults[1:4]:
+            line(f"{other['where']}  /  {fault_value(other)}", 15, SUB, "mono")
+
+        if has_chart:
+            chart_x = x + width + 24 if side_by_side else x
+            chart_y = top if side_by_side else y + 10
+            chart_right = sw - margin if side_by_side else x + width
+            chart_bottom = chart_y + min(290, max(138, sh * 0.34))
+            c.create_rectangle(chart_x, chart_y, chart_right, chart_bottom + 64, fill=SURFACE, outline=LINE)
+            c.create_text(chart_x + 16, chart_y + 17, text="Pin current", fill=TXT, font=F(16, "cond_b"), anchor="w")
+            alarms = {str(n): self.psu.get(f"12V-2x6_{n} Alarm", 0) for n in (1, 2)}
+            chart_font_size = max(8, min(14, int((chart_right - chart_x) / 38)))
+            draw_pins(c, chart_x + 8, chart_right - 16, chart_y + 63, chart_bottom,
+                      self.pins, chart_font_size, self.psu.get("+12V"), alarms)
+            if not side_by_side:
+                y = chart_bottom + 82
+        if kind == "pin":
+            line("Process closure", 15, SUB, "cond_b", 5)
+            result = line(self.closed_text(), 16, BAD if self.failed else TXT, "cond")
+            self.popup_items.append((c, result))
+
         c.scale("all", 0, 0, k, k)
+        bar = tk.Scrollbar(p, orient="vertical", command=c.yview)
+        c.configure(yscrollcommand=bar.set)
+
+        def fit(_event=None):
+            bounds = c.bbox("all")
+            bottom = max(c.winfo_height(), bounds[3] + round(24 * k))
+            c.configure(scrollregion=(0, 0, pw, bottom))
+            if bottom > c.winfo_height():
+                bar.place(relx=1, x=-2, y=round(header_h * k), rely=0, height=c.winfo_height(), anchor="ne")
+            else:
+                bar.place_forget()
+
+        c.bind("<Configure>", fit)
+        p.bind("<MouseWheel>", lambda e: c.yview_scroll(-int(e.delta / 120), "units"))
+        p.bind("<Next>", lambda e: c.yview_scroll(1, "pages"))
+        p.bind("<Prior>", lambda e: c.yview_scroll(-1, "pages"))
         return p
 
     def flash(self):
-        """Blink the band and frame twice a second, and keep the Action line current."""
+        """Pulse the alert marker and refresh process closure results."""
         self.flash_job = None
         if not self.popup:
             return
         self.flash_on = not self.flash_on
-        for c, band, frame, head, clock, accent in self.flash_items:
+        for c, marker, accent in self.flash_items:
             try:
-                c.itemconfig(band, fill=accent if self.flash_on else "#000000")
-                c.itemconfig(frame, outline=accent if self.flash_on else "#000000")
-                c.itemconfig(head, fill="#000000" if self.flash_on else accent)
-                c.itemconfig(clock, text=time.strftime("%H:%M:%S"), fill="#000000" if self.flash_on else accent)
+                c.itemconfig(marker, fill=accent if self.flash_on else mix(HEADER, accent, 0.24))
             except tk.TclError:
                 pass
         for c, item in self.popup_items:
             try:
-                c.itemconfig(item, text=self.closed_text(), fill=BAD if self.failed else TXT)
+                message = self.closed_text()
+                fill = BAD if self.failed else TXT
+                if c.itemcget(item, "text") != message or c.itemcget(item, "fill") != fill:
+                    c.itemconfig(item, text=message, fill=fill)
+                    c.event_generate("<Configure>")
             except (tk.TclError, RuntimeError):  # RuntimeError: the kill thread may rebind closed mid-sort
                 pass
         self.flash_job = self.root.after(450, self.flash)
