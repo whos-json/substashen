@@ -13,9 +13,9 @@ Substashen is a Windows dashboard for **NVIDIA GPUs with a 16-pin 12VHPWR or 12V
 | PSU +12 V is outside 11.6-12.6 V for three fresh samples | Sounds an alarm and covers every monitor. |
 | A cable's pins differ by at least 4 A at 15 A or more total for five seconds | Shows a warning and logs the event. |
 | A pin's running RMS current reaches 7 A, a GPU exceeds its configured cap by more than 20 W for 30 seconds, or Afterburner's applied power limit stays above the allowed margin for a minute | Shows a warning and logs the event. |
-| Required sensor data is missing, stale, or appears frozen | Shows **Not protected**. An offline alarm can appear after 30 seconds, subject to the two-minute startup grace period. |
+| Required sensor data is missing, more than 15 seconds old, or appears frozen | Shows **Not protected**. An offline alarm appears after about 30 seconds without good data, subject to the two-minute startup grace period. |
 
-**Protected** requires live data from all 12 distinct pin sensors and a valid PSU +12 V reading. Stale or frozen data cannot authorize process closure. Substashen verifies each process executable before attempting to close it. If Windows denies access or the executable cannot be verified, the alert reports the failure.
+**Protected** requires live data from all 12 distinct pin sensors and a valid PSU +12 V reading. Stale or frozen data cannot authorize process closure. Afterburner normally updates once a second but can fall several seconds behind while the CPU is at 100%, so readings up to 15 seconds old still count as live. The Link row says how old they are once they pass 5 seconds. Substashen verifies each process executable before attempting to close it. If Windows denies access or the executable cannot be verified, the alert reports the failure.
 
 ![Demo overcurrent alert showing 8.40 A on cable 1, pin 4](docs/screenshots/alert-overcurrent-demo.png)
 
@@ -65,6 +65,8 @@ For Windows startup, run `launcher\build.bat`, then double-click **Install Subst
 | `T` / **Test** | Play the alarm and preview the alert. No processes are closed. |
 | **Relaunch** | Restart the app. Monitoring pauses during the restart. |
 | Drag the header or resize grip | Move or resize the panel. The app saves its position and zoom. |
+
+The panel always stays whole on one monitor. If a monitor is disconnected or changes resolution, the panel moves or shrinks to fit, then returns to its saved place when the monitor is back.
 
 Click the panel before using shortcuts.
 

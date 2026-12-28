@@ -24,7 +24,9 @@ PIN_MAX_A, PIN_WARN_A, PIN_HARD_A, PIN_SANE_A = 8.0, 6.0, 10.0, 30.0  # limit / 
 PIN_GARBAGE_A = 1000.0  # at or above this a pin reading is a broken sensor value; 30-1000 A still counts as a fault
 V_MIN, V_MAX = 11.6, 12.6  # checked on the PSU's +12V output (Afterburner has no GPU-side 12 V input reading)
 GPU_TDP_W = 360            # RTX 5080 default power limit (colour thresholds, tooltip)
-STALE_S, FROZEN_S, OFFLINE_ALERT_S, STARTUP_GRACE_S = 5, 8, 30, 120  # frozen: real pins jitter every second under load
+# Afterburner updates once a second, but slips to 6-9 s while the CPU is at 100 %: slower than 15 s means it stopped
+SLOW_S, STALE_S, FROZEN_S, OFFLINE_ALERT_S, STARTUP_GRACE_S = 5, 15, 8, 30, 120
+FROZEN_SAMPLES = 4  # frozen: this many updates in a row repeat every pin exactly; real pins jitter under load
 SNOOZE_S, KILL_EVERY_S, TRACE_EVERY_S = 60, 3, 3
 PIN_RE = re.compile(r"\bpin", re.I)
 CONNECTOR_PIN_RE = re.compile(r"\+?12V-2x6_([12])\s+Pin\s*([1-6])(?:\s+Current)?", re.I)
@@ -815,7 +817,9 @@ def F(size, kind="mono"):
 def font(size, kind="mono"):
     key = F(size, kind)
     if key not in _fonts:
-        _fonts[key] = tkfont.Font(font=key)  # cached: creating Tk fonts every frame would be the slowest thing here
+        # cached: creating Tk fonts every frame would be the slowest thing here. Font(font=key) would round the pixel
+        # size to whole points and measure up to 15 % too narrow
+        _fonts[key] = tkfont.Font(family=key[0], size=key[1])
     return _fonts[key]
 
 
@@ -995,11 +999,14 @@ def draw_gpu_art(c, x0, y0, w, h, style, angles):
     return specs
 
 
-def monitors():
-    """(x, y, w, h, scale) of every monitor, in physical pixels."""
+def monitors(work=False):
+    """(x, y, w, h, scale) of every monitor, in physical pixels; work=True leaves out the taskbar."""
     rects = []
 
     def add(h, dc, r, d):
+        info = (ctypes.c_long * 10)(40)  # MONITORINFO: size, monitor rect, work rect, flags
+        if work and ctypes.windll.user32.GetMonitorInfoW(ctypes.c_void_p(h), info):
+            r = [info[5:9]]
         dpi = ctypes.c_uint(96)
         ctypes.windll.shcore.GetDpiForMonitor(ctypes.c_void_p(h), 0, ctypes.byref(dpi), ctypes.byref(ctypes.c_uint()))
         rects.append((r[0][0], r[0][1], r[0][2] - r[0][0], r[0][3] - r[0][1], dpi.value / 96))
@@ -1009,10 +1016,23 @@ def monitors():
     return rects or [(0, 0, ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1), SCALE)]
 
 
-def home_monitor():
+def home_monitor(mons):
     """Portrait monitor if there is one (the panel's intended home), else the primary one."""
-    mons = monitors()
     return next((m for m in mons if m[3] > m[2]), next((m for m in mons if m[:2] == (0, 0)), mons[0]))
+
+
+def fit_panel(mons, pos, dpi, zoom, height, extra=0):
+    """(x, y, zoom, monitor height) that shows the whole panel on one monitor: the one it is mostly on, else the home monitor.
+    pos None = centred at the top. `extra` = pixels below the panel (the DATA table)."""
+    home = home_monitor(mons)
+    w, h = W * dpi * zoom, height * dpi * zoom
+    x, y = pos or (home[0] + (home[2] - w) / 2, home[1] + 16 * dpi * zoom)
+    shown = lambda m: max(0, min(x + w, m[0] + m[2]) - max(x, m[0])) * max(0, min(y + h, m[1] + m[3]) - max(y, m[1]))
+    best = max(mons, key=shown)
+    mx, my, mw, mh, _ = best if shown(best) else home
+    zoom = min(zoom, mw / (W * dpi), mh / (height * dpi))
+    w, h = math.ceil(W * dpi * zoom), math.ceil(height * dpi * zoom) + extra
+    return round(max(mx, min(x, mx + mw - w))), round(max(my, min(y, my + mh - h))), zoom, mh
 
 
 # ---------- layout: a landscape band for the top of the portrait monitor ----------
@@ -1023,6 +1043,7 @@ H = LOW_Y + LOW_H
 FEEDER_Y = {"1": DIAG_Y + 116, "2": DIAG_Y + 292}
 MEM_WARN_C, MEM_MAX_C = 90, 100  # GDDR7: amber from 90 degC, red from 100 (it throttles around 105)
 PSU_KEYS = ("PSU Power Out", "PSU Efficiency", "PSU Temperature", "PSU Fan")
+TUNE_COLS = (664, 812, 926, 1070)  # clocks and applied settings share these columns: the MEM pair, for one, lines up
 GPU_COLS = (0, 122, 244)  # x offsets of the three GPU readout columns; fits "1,622 rpm" and "POWER ↑280"
 AB_EXE = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "MSI Afterburner", "MSIAfterburner.exe")
 LINK_HELP = ("Afterburner monitoring data.",
@@ -1037,6 +1058,7 @@ FLOW_STRAND_MIN_A = 0.4  # a single pin conductor starts showing pulses below th
 # half the blade gap per frame (Dell 11 blades = 16.4 deg) at the 12 fps frame rate, so fans never strobe backwards
 FAN_FULL_RPM, FAN_MAX_DPS, FAN_MIN_DPS = 3000, 190, 10
 BAR_OK = "#82817a"
+MAP_VOTES = 30
 
 
 class App:
@@ -1046,7 +1068,7 @@ class App:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Substashen.Panel")
         except Exception:
             pass
-        mx, my, mw, _mh, self.dpi = home_monitor()
+        self.dpi = home_monitor(monitors())[4]
         self.settings = load_json(SETTINGS_FILE)
         try:
             self.zoom = min(ZOOM_MAX, max(ZOOM_MIN, float(self.settings.get("zoom", 1.0))))
@@ -1064,11 +1086,6 @@ class App:
         r.configure(bg=BG)
         r.bind("<Map>", self.on_map)
         r.after(50, self.taskbar_button)
-        pos = self.settings.get("pos")
-        pos = pos if isinstance(pos, list) and len(pos) == 2 and all(type(v) is int for v in pos) else None
-        on_screen = pos and any(x <= pos[0] < x + w - 50 and y <= pos[1] < y + h - 50 for x, y, w, h, _ in monitors())
-        r.geometry(f"+{pos[0]}+{pos[1]}" if on_screen else
-                   f"+{mx + max(0, round((mw - W * SCALE) / 2))}+{my + round(16 * SCALE)}")  # top of home monitor
         # two sizes: full (everything) and standard (no trend/energy row); anything else saved becomes standard
         self.view = self.settings.get("view") or "standard"
         self.view = self.view if self.view in VIEWS else "standard"
@@ -1090,7 +1107,7 @@ class App:
         c.bind("<Leave>", lambda e: r.attributes("-alpha", self.idle_alpha))
         r.bind("<Key>", self.on_key)  # keys work once the panel has been clicked (it takes focus on click)
         r.attributes("-alpha", self.idle_alpha)
-        self.resizing, self.zoom_job, self.started = False, None, time.monotonic()
+        self.resizing, self.moving, self.zoom_job, self.started = False, False, None, time.monotonic()
         self.warnings, self.adv_mem, self.last_collect, self.last_tick = {}, {}, None, time.monotonic()
         self.recent = collections.deque(maxlen=8)  # recent incidents, shown in the DATA view
         self.day_stats, self.day_saved = self.load_day(), time.monotonic()
@@ -1108,7 +1125,7 @@ class App:
         self.pins, self.psu, self.gpus, self.popup, self.popup_sev, self.popup_items = {}, {}, {}, None, 0, []
         self.snooze_until, self.snooze_sev = 0, 0
         self.streak, self.arrivals = collections.Counter(), collections.deque(maxlen=11)
-        self.unprotected_since, self.offline_alerted, self.reason = None, False, None
+        self.unprotected_since, self.offline_alerted, self.reason, self.resumed = None, False, None, 0.0
         self.resume_logged = False  # one RESUME event per stall episode, not one per stalled tick
         self.frozen = (None, time.monotonic())
         self.last_kill, self.kill_thread, self.closed, self.failed, self.kill_gen = 0, None, set(), set(), 0
@@ -1123,10 +1140,11 @@ class App:
                 raise ValueError
         except (TypeError, ValueError):
             self.cable_map = {"1": "0", "2": "1"}
-        self.map_score = 0.0
+        self.map_score, self.map_sample, self.adv_sample = 0, None, None
         self.items, self.cache, self.sig = {}, {}, None
         self.help_text, self.link_now, self.link_idle = None, (None, None), ""
         r.protocol("WM_DELETE_WINDOW", self.ask_quit)
+        self.place()
         self.tick()
         self.root.after(4000, self.lean_memory)  # once start-up has settled: freeze GC, page out unused RAM
         self.animate()
@@ -1159,9 +1177,10 @@ class App:
     def toggle_view(self):  # C key / double-click header: full <-> standard
         self.view = VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
         self.settings["view"] = self.view
-        save_json(SETTINGS_FILE, self.settings)
+        self.save_settings()
         self.c.config(height=self.ph() * SCALE)
         self.sig = None
+        self.place()
         self.render(self.last_frame)
 
     def toggle_night(self):
@@ -1171,49 +1190,70 @@ class App:
     def toggle_opacity(self):
         self.idle_alpha = 0.8 if self.idle_alpha >= 1.0 else 1.0
         self.settings["idle_opacity"] = self.idle_alpha
-        save_json(SETTINGS_FILE, self.settings)
+        self.save_settings()
+
+    def save_settings(self):
+        if not DEMO:  # a demo beside the real panel must not move or re-wire it
+            save_json(SETTINGS_FILE, self.settings)
 
     def press(self, e):
         self.c.focus_set()
-        self.resizing = self.in_grip(e)
+        self.resizing, self.moving = self.in_grip(e), False
         self._drag = (e.x, e.y)
 
     def drag(self, e):
         if self.resizing:  # aspect ratio is fixed; width decides the zoom
             rx = self.root.winfo_rootx()
-            mon = next((m for m in monitors() if m[0] <= rx < m[0] + m[2]), None)
+            mon = next((m for m in monitors(work=True) if m[0] <= rx < m[0] + m[2]), None)
             cap = min(ZOOM_MAX, (mon[0] + mon[2] - rx) / (W * self.dpi)) if mon else ZOOM_MAX  # stay on this monitor
             want = max(ZOOM_MIN, min(cap, (e.x_root - rx) / (W * self.dpi)))
             self._want_zoom = want
             if not self.zoom_job:  # throttle rebuilds while dragging
                 self.zoom_job = self.root.after(120, self.apply_zoom)
         else:
+            self.moving = True
             self.root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
 
     def release(self, e):
+        if not (self.moving or self.resizing):
+            return  # a plain click: nothing moved, don't rewrite settings.json
+        self.settings["pos"] = [self.root.winfo_x(), self.root.winfo_y()]
         if self.resizing:
-            self.resizing = False
             self.apply_zoom()
-        self.remember_pos(force=False)
+        self.moving = self.resizing = False
+        self.settings["zoom"] = round(self.zoom, 3)
+        self.save_settings()
+        self.place()
 
     def apply_zoom(self):
-        global SCALE
         self.zoom_job = None
         z = getattr(self, "_want_zoom", self.zoom)
-        if abs(z - self.zoom) < 0.005:
-            return
-        self.zoom, SCALE = z, self.dpi * z
-        self.c.config(width=W * SCALE, height=self.ph() * SCALE)
-        self.table.config(font=(FONT["mono"], -round(11 * SCALE)))
-        self.sig = None  # full rebuild at the new size
-        self.render(self.last_frame)
+        if abs(z - self.zoom) >= 0.005:
+            self.zoom = z
+            self.place()
 
-    def remember_pos(self, force=True):
-        pos, zoom = [self.root.winfo_x(), self.root.winfo_y()], round(self.zoom, 3)
-        if not force and self.settings.get("pos") == pos and self.settings.get("zoom") == zoom:
-            return  # a plain click: nothing moved, don't rewrite settings.json
-        self.settings["pos"], self.settings["zoom"] = pos, zoom
-        save_json(SETTINGS_FILE, self.settings)
+    def place(self):
+        """Keep the whole panel on a screen. The saved position and zoom stay the user's wish, so when a monitor
+        drops out or changes resolution the panel moves or shrinks to fit, then goes back once it returns."""
+        global SCALE
+        if self.moving or not self.visible():
+            return
+        pos = self.settings.get("pos")
+        pos = pos if isinstance(pos, list) and len(pos) == 2 and all(type(v) is int for v in pos) else None
+        mons = monitors(work=True)
+        x, y, zoom, room = fit_panel(mons, pos, self.dpi, self.zoom, self.ph())
+        if abs(self.dpi * zoom - SCALE) > 1e-6:
+            SCALE = self.dpi * zoom
+            self.c.config(width=W * SCALE, height=self.ph() * SCALE)
+            self.table.config(font=(FONT["mono"], -round(11 * SCALE)))
+            self.sig = None  # full rebuild at the new size
+            self.render(self.last_frame)
+        if self.show_table:  # as many rows as fit under the panel; the wheel scrolls to the rest
+            line = tkfont.Font(font=self.table["font"]).metrics("linespace") + 1
+            self.table.config(height=max(1, min(34, int((room - self.ph() * SCALE) / line) - 3)))
+            y = fit_panel(mons, pos, self.dpi, self.zoom, self.ph(), self.table.winfo_reqheight())[1]
+        if (self.root.winfo_x(), self.root.winfo_y()) != (x, y):
+            self.root.geometry(f"+{x}+{y}")
 
     def minimize(self):
         """Borderless windows can't be minimized; give it a frame for the trip to the taskbar."""
@@ -1241,6 +1281,8 @@ class App:
         return not self.popup and self.root.state() == "normal"
 
     def ask_quit(self):
+        if not self.popup:
+            self.root.deiconify()  # closed from the taskbar while minimized: the question has to be visible
         self.confirm_until = time.monotonic() + 6  # the header turns into a "stop protection?" prompt for 6 s
         self.root.after(6100, lambda: self.render(self.last_frame))
         self.render(self.last_frame)
@@ -1267,8 +1309,6 @@ class App:
             self.save_day()
         self.write_day("DAY-SO-FAR")
         self.event("STOP", why)
-        if not DEMO:
-            self.remember_pos()
         alarm_stop()
         # Logs and settings are written (synchronously) above. Tearing Tk down then let Tcl 9 hit an
         # "alloc: invalid block" panic on exit, so end the process here; Windows reclaims the windows and handles.
@@ -1284,7 +1324,8 @@ class App:
     def tick(self):
         now = time.monotonic()
         gap, self.last_tick = now - self.last_tick, now
-        if gap > 5:  # the PC slept or the app stalled: nothing was checked meanwhile; restart the timers cleanly
+        if gap > STALE_S:  # the PC slept or the app stalled: nothing was checked meanwhile; restart the timers cleanly
+            self.resumed = now
             self.protect_until = 0.0
             self.kill_gen += 1
             if not self.resume_logged:  # one event per stall episode, not one per stalled tick
@@ -1368,13 +1409,13 @@ class App:
         now = time.monotonic()
         reason = "Afterburner isn't running" if readings is None else coverage(readings, age)
         fresh = readings is not None and -STALE_S <= age <= STALE_S
-        frozen = self.frozen_reason(readings, now) if fresh and reason is None else None
+        frozen = self.frozen_reason(readings, now, sample) if fresh and reason is None else None
         if not fresh:
             self.frozen = (None, now)
         reason = reason or frozen
         self.reason = reason
-        if reason:
-            self.unprotected_since = self.unprotected_since or now
+        if reason:  # counted from the last good data, but never from before a sleep
+            self.unprotected_since = self.unprotected_since or max(self.resumed, now - min(max(age, 0), STALE_S))
         else:
             self.unprotected_since, self.offline_alerted = None, False
         faults = self.evaluate(check(readings), sample) if fresh and not frozen else self.evaluate([])
@@ -1398,6 +1439,7 @@ class App:
             self.render(self.last_frame)
             if int(now) % 5 == 0:
                 self.root.attributes("-topmost", True)  # re-assert: some full-screen apps push topmost windows down
+                self.place()
         if self.show_table and readings and self.visible():
             self.fill_table(readings)
 
@@ -1424,16 +1466,19 @@ class App:
         return {"kind": "offline", "title": "Protection offline", "where": reason, "show": "NO DATA",
                 "val": 0, "unit": "", "limit": "pin currents can't be checked"}
 
-    def frozen_reason(self, readings, now):
+    def frozen_reason(self, readings, now, sample):
         """Afterburner can keep running while its PSU plugin stops updating. Real pins under load always jitter,
-        so identical values for FROZEN_S while the GPUs draw real power means the plugin froze."""
+        so identical values for FROZEN_S and FROZEN_SAMPLES updates while the GPUs draw real power means the plugin
+        froze. Updates are counted because one late update also repeats its values on every tick."""
         pins = tuple(v for s, l, v, u in readings
                      if s == "MSI PSU" and u == "A" and CONNECTOR_PIN_RE.fullmatch(l))
         if pins != self.frozen[0]:
-            self.frozen = (pins, now)
+            self.frozen, self.frozen_seen = (pins, now), [sample, 0]
             return None
+        if sample != self.frozen_seen[0]:
+            self.frozen_seen = [sample, self.frozen_seen[1] + 1]
         load = sum(v for s, l, v, u in readings if l == "GPU Power")
-        if load >= 150 and now - self.frozen[1] > FROZEN_S:
+        if load >= 150 and now - self.frozen[1] > FROZEN_S and self.frozen_seen[1] >= FROZEN_SAMPLES:
             return f"PSU readings frozen for {now - self.frozen[1]:.0f} s"
         return None
 
@@ -1496,12 +1541,10 @@ class App:
         st = self.day_stats.setdefault("psu", {})  # today's sum, count, min, max per PSU reading
         for key in PSU_KEYS:
             v = psu.get(key)
-            if v is not None:
+            if v is not None and fresh:
                 a = st.setdefault(key, [0.0, 0, v, v])
                 a[0], a[1], a[2], a[3] = a[0] + v, a[1] + 1, min(a[2], v), max(a[3], v)
         now = time.monotonic()
-        dt = min(now - self.last_collect, 5) if self.last_collect else 1.0
-        self.last_collect = now
         if self.day_stats["date"] != datetime.date.today():  # daily summary: written when the date changes
             self.write_day()
             self.day_stats, self.day_saved = self.new_day(), 0  # saved below: yesterday's DAILY line is never repeated
@@ -1512,6 +1555,10 @@ class App:
             every = [a for v in self.pins.values() for _, a in v]
             if every:
                 self.hist["worst"].append(max(every))
+        if fresh and self.last_sample != self.adv_sample:  # a late sample is re-read every tick: it counts once
+            self.adv_sample = self.last_sample
+            dt = min(now - self.last_collect, STALE_S) if self.last_collect else 1.0
+            self.last_collect = now
             self.day_pins(dt)
             active = advisory_checks(self.pins, {g: d["v"].get("GPU Power") for g, d in gpus.items()}, self.power_cap,
                                      self.adv_mem, now, dt, {g: o.get("power") for g, o in self.oc.items()})
@@ -1541,7 +1588,11 @@ class App:
             d["above_warn_s"] += dt
 
     def infer_cable_map(self):
-        """Afterburner doesn't say which cable feeds which card: match cable watts to card watts while under load."""
+        """Afterburner doesn't say which cable feeds which card: match cable watts to card watts while under load.
+        Card and PSU readings lag each other when load jumps, so it takes MAP_VOTES samples more for one wiring than the other."""
+        if self.last_sample in (None, self.map_sample):  # stale data, or a sample that already voted
+            return
+        self.map_sample = self.last_sample
         v12, g = self.psu.get("+12V"), self.gpus
         if not v12 or set(self.pins) != {"1", "2"} or set(g) != {"0", "1"}:
             return
@@ -1551,17 +1602,18 @@ class App:
             return  # idle or equal load: no evidence either way
         straight = abs(cw["1"] - gw["0"]) + abs(cw["2"] - gw["1"])
         crossed = abs(cw["1"] - gw["1"]) + abs(cw["2"] - gw["0"])
-        self.map_score = max(-300.0, min(300.0, self.map_score * 0.98 + (straight - crossed)))
-        want = {"1": "1", "2": "0"} if self.map_score > 150 else {"1": "0", "2": "1"} if self.map_score < -150 else None
+        self.map_score = max(-MAP_VOTES, min(MAP_VOTES, self.map_score + (1 if straight > crossed else -1)))
+        want = {"1": "1", "2": "0"} if self.map_score == MAP_VOTES else {"1": "0", "2": "1"} if self.map_score == -MAP_VOTES else None
         if want and want != self.cable_map:
             self.cable_map = want
             self.settings["cable_map"] = want
-            save_json(SETTINGS_FILE, self.settings)
+            self.save_settings()
             log(f"cable map now {want}")
 
     def toggle_table(self):
         self.show_table = not self.show_table
-        self.table.pack() if self.show_table else self.table.pack_forget()
+        self.table.pack(fill="x") if self.show_table else self.table.pack_forget()
+        self.place()
         self.style_data_btn()
 
     def style_data_btn(self):
@@ -1607,6 +1659,7 @@ class App:
         issue, fix = self.link_now
         self.set("issue", text=issue or self.link_idle, fill=WARN if issue else SUB,
                  font=F(12, "cond_b") if issue else F(11, "cond"))
+        self.move("issue", (self.issue_x if fix else W - 14, HEAD_H + LINK_H / 2))  # no button: use the free edge
         self.set("fix_btn", state="normal" if fix else "hidden")
         self.set("fix_btn_t", text=fix or "", state="normal" if fix else "hidden")
         # hover help covers the whole LINK row while the pointer is on something, then the row comes back
@@ -1747,27 +1800,33 @@ class App:
         self.tip(c.create_text(14, ly, text="LINK", fill=TXT2, font=F(11, "cond_b"), anchor="w"),
                  "Data links: Afterburner freshness, GPUs seen, pin sensors, PSU 12 V reading, PSU USB.")
         x = 52
-        for i, label in enumerate(("AFTERBURNER", "GPUS", "PIN SENSORS", "12V READING", "PSU USB")):
+        for i, (label, widest) in enumerate((("AFTERBURNER", "STALE"), ("GPUS", "2/2"), ("PIN SENSORS", "12/12"),
+                                             ("12V READING", "MISSING"), ("PSU USB", "NO REPLY"))):
             self.put(f"seg{i}_sq", c.create_rectangle(x, ly - 4, x + 8, ly + 4, fill=DIM, outline=""))
             label_item = self.text(f"segl{i}", x + 13, ly, label, SUB, 11, "cond_b")
-            # generous gap: at small zooms rounded font sizes render wider than the measure suggests
-            value_item = self.text(f"seg{i}", x + 13 + font(11, "cond_b").measure(label) / SCALE + 12, ly, "", TXT2, 11)
+            vx = x + 13 + font(11, "cond_b").measure(label) / SCALE + 8
+            value_item = self.text(f"seg{i}", vx, ly, "", TXT2, 11)
             self.tip([self.items[f"seg{i}_sq"], label_item, value_item], LINK_HELP[i])
-            x += font(11, "cond_b").measure(label) / SCALE + 72  # even gaps whatever the label length
+            x = vx + font(11).measure(widest) / SCALE + 16
         bx = W - 14
         bw = font(10, "mono_m").measure("START AFTERBURNER") / SCALE + 16
         self.put("fix_btn", c.create_rectangle(bx - bw, ly - 9, bx, ly + 9, fill=WARN, outline=""))
         self.text("fix_btn_t", bx - bw / 2, ly, "", BG, 10, "mono_m", "center")
         for n in ("fix_btn", "fix_btn_t"):
             c.tag_bind(self.items[n], "<Button-1>", lambda e: self.open_afterburner())
-        self.text("issue", bx - bw - 12, ly, "", WARN, 12, "cond_b", "e")
+        self.issue_x = bx - bw - 12
+        self.text("issue", self.issue_x, ly, "", WARN, 12, "cond_b", "e")
         self.put("help_bg", c.create_rectangle(1, HEAD_H + 1, W - 2, HEAD_H + LINK_H - 1, fill=HEADER, outline="",
                                                state="hidden"))
         self.text("help_t", 14, ly, "", TXT, 12, "cond_b", "w")
         c.itemconfig(self.items["help_t"], state="hidden")
         if not live:
-            c.create_text(14, DIAG_Y + 40, text="Waiting for MSI Afterburner", fill=TXT2,
-                          font=F(14, "cond_b"), anchor="w")
+            my = (DIAG_Y + self.ph()) / 2
+            c.create_text(W / 2, my - 50, text="Pin currents can't be read", fill=WARN, font=F(24, "cond_b"))
+            c.create_text(W / 2, my + 20, fill=TXT2, font=F(15, "cond"), justify="center",
+                          text="MSI Afterburner isn't running, so GPU programs won't be closed if a pin overheats.\n"
+                               "Press Start Afterburner above. This panel reconnects by itself.\n\n"
+                               "Still nothing? Enable the PSU plugin and its graphs in Afterburner: Settings > Monitoring.")
         else:
             self.build_diagram()
             if self.view == "full":
@@ -1793,7 +1852,7 @@ class App:
         x = W - 14  # colour legend, right-aligned: what the pin colours mean
         for label, col in ((f"> {PIN_MAX_A:.0f} A LIMIT", BAD), (f"\u2265 {PIN_WARN_A:.0f} A CAUTION", WARN)):
             c.create_text(x, DIAG_Y + 16, text=label, fill=S_LBL, font=F(11, "cond"), anchor="e")
-            x -= font(11, "cond").measure(label) / SCALE + 8
+            x -= font(11, "cond").measure(label) / SCALE + 6
             c.create_rectangle(x - 9, DIAG_Y + 12, x, DIAG_Y + 21, fill=col, outline="")
             x -= 22
         # source: the PSU
@@ -1872,7 +1931,8 @@ class App:
             self.text(f"val{n}_{k}", 550, yk, "", S_VAL, 13, "mono_m", "e")
             self.tip([row, self.items[f"bar{n}_{k}"], self.items[f"val{n}_{k}"]], help_txt)
             # one strand per conductor: pulses at this pin's own rate, so uneven sharing is visible as motion
-            self.flow_path(f"p{n}_{pin}", (n, pin), [(292, yf), (308, yk), (556, yk), (572, yf)],
+            # only along the bar: a dot crossing the printed value reads as a decimal point or a colon
+            self.flow_path(f"p{n}_{pin}", (n, pin), [(348, yk), (486, yk)],
                            FLOW_STRAND_MIN_A, 2, 1.6)
         # balance: a band from this cable's lowest to highest pin. Narrow = pins share evenly; wide = one pin
         # carries more than its share, the pattern that comes before a connector overheats.
@@ -1892,7 +1952,7 @@ class App:
                 c.create_text(348 + 138 * amps / 10, sy + 16, text=f"{amps} A" if amps == 10 else str(amps),
                               fill=LIMIT_MARK if amps == 8 else DIM, font=F(11))
         c.create_line(572, yf, 650, yf, fill=S_BUS, width=2 * SCALE)
-        # the whole trail in motion: in from the bus, through the six conductors above, out to the card
+        # the whole trail in motion: in from the bus, through the six bars above, out to the card
         self.flow_path(f"i{n}", (n, "tr"), [(bus_x, yf), (292, yf)], FLOW_MIN_A, 3, 0.5)
         self.flow_path(f"o{n}", (n, "out"), [(572, yf), (650, yf)], FLOW_MIN_A, 3, 0.5)
         self.text(f"fi{n}", 588, yf - 15, "", S_VAL, 13, "mono_m")  # cable total current, above the line
@@ -1916,8 +1976,8 @@ class App:
         # card model above its drawing; the cards don't report a model name, so settings.json "gpu_models" can set it
         gm = self.settings.get("gpu_models")
         model = gm.get(brand) if isinstance(gm, dict) else None  # hand-edited: anything but text is ignored
-        model = model.strip() if isinstance(model, str) and model.strip() else f"{brand} GeForce RTX 5080"
-        c.create_text(664, yf - 46, text=model.upper(), fill=S_NAME, font=F(11, "mono_m"))
+        model = model.strip() if isinstance(model, str) and model.strip() else f"{brand} {parts[1].replace('NVIDIA', '').strip() if len(parts) > 1 else ''}"
+        c.create_text(664, yf - 46, text=model.upper(), fill=S_NAME, font=F(11, "mono_m"), anchor="w")
         for r, labs in enumerate((("TEMP", "MEMORY", "POWER"), ("FANS", "VRAM", "LOAD"))):
             y = yf - 22 + r * 46
             for col, (lab, dx) in enumerate(zip(labs, GPU_COLS)):
@@ -1927,39 +1987,20 @@ class App:
                     lx = gx + dx + (c.bbox(lab_i)[2] - c.bbox(lab_i)[0]) / SCALE + 5  # text is in pixels already
                     self.text(f"g{g}_max{col}", lx, y - 12, "", DIM, 11)
         # live core / memory clock and voltage: what the card runs right now, between the readouts and the settings row
-        for k, (lab, tip) in enumerate((("CORE CLK", f"GPU{g}: live core clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
-                                        ("MEM CLK", f"GPU{g}: live memory clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
-                                        ("VOLTAGE", f"GPU{g}: live core voltage in millivolts. From MSI Afterburner when it publishes one; otherwise read straight from the card via NVAPI."))):
-            cx, cy = 664 + k * 176, yf + 58
-            self.tip(c.create_text(cx, cy, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"), tip)
-            self.text(f"g{g}_clk{k}", cx + font(11, "cond").measure(lab) / SCALE + 8, cy, "", S_VAL, 12, "mono")
-        # what Afterburner has applied: one quiet line under the drawing and the readouts. Placed by place_oc().
-        for k, lab in enumerate(("POWER", "CORE", "MEM", "TEMP LIMIT")):
-            self.put(f"g{g}_ocl{k}", c.create_text(664, yf + 86, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"))
-            self.tip(self.text(f"g{g}_oc{k}", 664, yf + 86, "", S_VAL, 12, "mono"),
+        for x, k, lab, tip in ((TUNE_COLS[0], 0, "CORE CLK", f"GPU{g}: live core clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
+                               (TUNE_COLS[2], 1, "MEM CLK", f"GPU{g}: live memory clock, as MSI Afterburner reports it. The row below shows the offsets Afterburner has applied on top of the stock clocks."),
+                               (TUNE_COLS[1], 2, "VOLTAGE", f"GPU{g}: live core voltage in millivolts. From MSI Afterburner when it publishes one; otherwise read straight from the card via NVAPI.")):
+            cy = yf + 58
+            self.tip(c.create_text(x, cy, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w"), tip)
+            self.text(f"g{g}_clk{k}", x + font(11, "cond").measure(lab) / SCALE + 8, cy, "", S_VAL, 12, "mono")
+        # what Afterburner has applied: one quiet line under the drawing and the readouts
+        for k, x, lab in ((0, TUNE_COLS[1], "POWER LIMIT"), (1, TUNE_COLS[0], "CORE OFFSET"), (2, TUNE_COLS[2], "MEM OFFSET"),
+                          (3, TUNE_COLS[3], "TEMP LIMIT")):
+            c.create_text(x, yf + 86, text=lab, fill=S_LBL, font=F(11, "cond"), anchor="w")
+            self.tip(self.text(f"g{g}_oc{k}", x + font(11, "cond").measure(lab) / SCALE + 8, yf + 86, "", S_VAL, 12, "mono"),
                      f"GPU{g}: settings MSI Afterburner has applied (read only). Power limit is % of the card's "
                      f"{GPU_TDP_W} W default (75% = {GPU_TDP_W * 75 // 100} W); offsets are added to stock clocks; "
                      f"n/a = this card doesn't expose it.")
-        self.oc_gx = gx
-        self.oc_y = getattr(self, "oc_y", {})
-        self.oc_y[g] = yf + 86
-
-    def place_oc(self, g, y):
-        """Lay out the settings row from what it shows: MEM and TEMP LIMIT on the first two readout columns when
-        everything fits, else four evenly spaced cells (wide values such as a +3000 MHz memory offset)."""
-        c, gx = self.c, self.oc_gx
-        bw = lambda name: (lambda b: (b[2] - b[0]) / SCALE)(c.bbox(self.items[name]))  # text is in pixels already
-        lw = [bw(f"g{g}_ocl{k}") for k in range(4)]
-        cw = [lw[k] + 6 + bw(f"g{g}_oc{k}") for k in range(4)]
-        gap = (gx - 664 - cw[0] - cw[1]) / 2
-        if gap >= 12 and cw[2] <= GPU_COLS[1] - 12 and gx + GPU_COLS[1] + cw[3] <= W - 14:
-            xs = [664, 664 + cw[0] + gap, gx, gx + GPU_COLS[1]]
-        else:
-            gap = max(8, (W - 14 - 664 - sum(cw)) / 3)
-            xs = [664 + sum(cw[:k]) + k * gap for k in range(4)]
-        for k, x in enumerate(xs):
-            self.move(f"g{g}_ocl{k}", (x, y))
-            self.move(f"g{g}_oc{k}", (x + lw[k] + 6, y))
 
     def build_lower(self):
         c = self.c
@@ -1973,11 +2014,11 @@ class App:
         rows = [("worst", "HIGHEST PIN", "A")] + [(g, f"GPU{g} POWER", "W") for g in sorted(self.gpus)[:2]]
         for i, (key, label, unit) in enumerate(rows):
             ty0, ty1 = y0 + 48 + i * 52, y0 + 78 + i * 52  # label row sits clear above the plot and its limit line
-            tx0, tx1 = 14, 746 - 52
+            tx0, tx1 = 14, 746 - 56
             c.create_text(tx0, ty0 - 11, text=label, fill=S_LBL, font=F(11, "cond"), anchor="w")
             self.text(f"peak{key}", tx1, ty0 - 11, "", TXT2, 11, "mono", "e")
             c.create_line(tx0, ty1, tx1, ty1, fill=GRID)
-            self.text(f"top{key}", tx1 + 44, ty0, "", SUB, 10, "mono", "e")
+            self.text(f"top{key}", 746 - 14, ty0, "", SUB, 10, "mono", "e")
             if key == "worst":  # the 8 A limit, drawn whenever it falls inside the current scale
                 self.put("limworst", c.create_line(tx0, ty0, tx1, ty0, fill=LIMIT_MARK, dash=(4, 3), state="hidden"))
             self.put(f"trace{key}", c.create_line(0, 0, 0, 0, fill=TXT2, width=1.4 * SCALE, state="hidden"))
@@ -2019,6 +2060,8 @@ class App:
         a = self.arrivals
         gaps = sorted(y - x for x, y in zip(a, list(a)[1:]))
         interval = f"Sensor interval {gaps[len(gaps) // 2]:.1f} s" if gaps else ""
+        if age > SLOW_S:  # late but not stopped: say so instead of raising a false "not protected"
+            interval = f"Afterburner is slow: readings are {age:.0f} s old"
         self.link_idle = "  ·  ".join(part for part in ("DEMO" if DEMO else "", interval) if part)
         issue, fix, segs = self.link_state(readings, age)
         if self.error:
@@ -2027,10 +2070,10 @@ class App:
             issue = next(iter(self.warnings.values()))
         calm = not issue and all(col == OK for _l, col, _v in segs)  # all fine: one line, no indicator clutter
         for i, (label, col, val) in enumerate(segs):
-            shown = "normal" if not calm or i == 0 else "hidden"
+            shown = "hidden" if self.error else "normal" if not calm or i == 0 else "hidden"
             self.set(f"seg{i}_sq", fill=col, state=shown)
             self.set(f"segl{i}", text="ALL LINKS LIVE" if calm else label, fill=SUB, state=shown)
-            self.set(f"seg{i}", text=val, fill=col if col != OK else TXT2, state="hidden" if calm else "normal")
+            self.set(f"seg{i}", text=val, fill=col if col != OK else TXT2, state="hidden" if calm or self.error else "normal")
         self.link_now = (issue, fix)
         self.show_issue()
         self.c.update_idletasks()  # repaint each region on its own: Tk merges all changes into one box
@@ -2224,12 +2267,10 @@ class App:
                  ("-" if not oc else "n/a" if oc["temp"] is None else f"{oc['temp']} °C"))
         for k, txt in enumerate(cells):
             self.set(f"g{g}_oc{k}", text=txt, fill=V if txt not in ("-", "n/a") else DIM)
-        if self.cache.get("ocrow" + g) != cells:  # re-place only when the text changes (every few seconds at most)
-            self.cache["ocrow" + g] = cells
-            self.place_oc(g, self.oc_y[g])
 
     def fill_table(self, readings):
         t = self.table
+        top = t.yview()[0]  # refilled every second: keep the place the user scrolled to
         t.delete("1.0", "end")
         t.insert("end", "KEYS  T test · D data · M minimize · C size · N night · O see-through\n\n", "h")
         t.insert("end", "RECENT EVENTS (full history in incidents.log)\n", "h")
@@ -2254,6 +2295,7 @@ class App:
             bad = (unit == "A" and PIN_RE.search(label) and val > PIN_MAX_A) or (label.endswith("Alarm") and val) or \
                   (label == "+12V" and not V_MIN <= val <= V_MAX)
             t.insert("end", f"{label[:44]:44}{val:>11.3f} {unit}\n", "bad" if bad else "")
+        t.yview_moveto(top)
 
     def animate(self):
         """Turns the fan blades between full redraws; idles while the fans are stopped."""
@@ -2471,7 +2513,8 @@ class App:
             line(f"{fault['where']}  /  Limit {fault['limit']}", 18, TXT2, "cond_b", 18)
         elif kind == "offline":
             line(fault["where"], 20, WARN, "cond_b")
-            line("Check that MSI Afterburner and the MSI PSU plugin are running. Check the PSU USB connection.", 17, TXT2)
+            line("The pins aren't being watched, so GPU programs won't be closed if one overheats. Restart MSI Afterburner. "
+                 "If that doesn't help, check its PSU plugin (Settings > Monitoring) and the PSU USB cable.", 17, TXT2)
         else:
             line("This test plays the alarm and shows the alert. No programs were closed.", 17, TXT2)
 
@@ -2599,9 +2642,10 @@ def selftest():
     pins = [(psu, f"+12V-2x6_{c} Pin{p} Current", 4.0, "A") for c in (1, 2) for p in range(1, 7)]
     ok = pins + [(psu, "+12V", 12.09, "V"), (psu, "+12V Current", 40.0, "A")]
     assert check(ok) == [] and coverage(ok, 0) is None
-    assert coverage(ok, 9).startswith("Afterburner stopped") and coverage(ok[1:], 0) == "only 11 of 12 pin readings"
+    assert coverage(ok, 9.3) is None  # Afterburner at 100 % CPU: late, not stopped
+    assert coverage(ok, STALE_S + 1).startswith("Afterburner stopped") and coverage(ok[1:], 0) == "only 11 of 12 pin readings"
     assert coverage(ok[1:] + [ok[1]], 0) == "only 11 of 12 pin readings"
-    assert coverage(ok, -9) == "Afterburner timestamp is ahead of the system clock"
+    assert coverage(ok, -STALE_S - 1) == "Afterburner timestamp is ahead of the system clock"
     f = check(ok + [(psu, "+12V", 11.5, "V")])
     assert len(f) == 1 and f[0]["kind"] == "volt"
     f = check(ok + [(psu, "+12V", 12.7, "V"), (psu, "+12V-2x6_2 Pin4 Current", 8.3, "A")])
@@ -2640,6 +2684,34 @@ def selftest():
         os.remove(DAY_FILE) if os.path.exists(DAY_FILE) else None
         DAY_FILE = keep
     assert app.evaluate(volt) == [] and app.evaluate(volt) == [] and len(app.evaluate(volt)) == 1
+    # frozen plugin: repeated updates count, one late update seen on many ticks doesn't
+    load = pins + [("GPU [#0]: x", "GPU Power", 200.0, "W")]
+    app.frozen = (None, 0)
+    assert all(app.frozen_reason(load, t, 1) is None for t in range(15))
+    assert [app.frozen_reason(load, 15 + t, 2 + t) is None for t in range(5)] == [True] * 3 + [False] * 2
+    # cable map: a few lagging samples never flip it, sustained evidence does, a repeated sample votes once
+    app.settings, app.cable_map, app.map_score, app.map_sample = {}, {"1": "0", "2": "1"}, 0, None
+    app.save_settings = lambda: None
+    app.psu, app.pins = {"+12V": 12.0}, {"1": [(1, 20.0)], "2": [(1, 2.0)]}
+    app.gpus = {"0": {"v": {"GPU Power": 20.0}}, "1": {"v": {"GPU Power": 240.0}}}
+    for t in range(1, 100):
+        app.last_sample = min(t, MAP_VOTES - 1)
+        app.infer_cable_map()
+    assert app.cable_map == {"1": "0", "2": "1"}
+    app.last_sample = 1000
+    app.infer_cable_map()
+    assert app.cable_map == {"1": "1", "2": "0"}
+    # the panel is always whole: this PC's portrait screen at 125 % beside a 4K one
+    mons = [(-1440, 0, 1440, 2560, 1.25), (0, 0, 3840, 2160, 1.5)]
+    for pos in (None, [-1437, 133], [-300, 2400], [3700, -500], [9000, 9000]):
+        for zoom in (0.8, 1.0, 2.0):
+            for extra in (0, 400):
+                x, y, z, _ = fit_panel(mons, pos, 1.25, zoom, H, extra)
+                right, bottom = x + W * 1.25 * z, y + H * 1.25 * z + extra
+                assert any(m[0] <= x and m[1] <= y and right <= m[0] + m[2] + 1 and bottom <= m[1] + m[3] + 1 for m in mons), \
+                    (pos, zoom, extra, x, y, z)
+    assert fit_panel(mons, [-1429, 150], 1.25, 0.943, H)[:3] == (-1429, 150, 0.943)  # already whole: left alone
+    assert fit_panel(mons[1:], [-1429, 150], 1.25, 0.943, H)[:2] == (0, 150)  # its monitor is off: moves to the other one
     # Afterburner's monitoring memory, rebuilt under a private name: offsets, in-place reads, stale and bad headers
     global MAHM_NAME, MSI_RECORD
     k32.CreateFileMappingW.restype = ctypes.c_void_p
